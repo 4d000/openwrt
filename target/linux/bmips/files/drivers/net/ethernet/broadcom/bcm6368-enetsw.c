@@ -21,6 +21,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/reset.h>
 #include <linux/version.h>
+#include "bcm63268_fap_offload.h"
 
 /* TODO: Bigger frames may work but we do not trust that they are safe on all
  * platforms so more research is needed, a max frame size of 2048 has been
@@ -35,13 +36,14 @@
  */
 #define ENETSW_MAX_MTU			(ENETSW_MAX_FRAME - VLAN_ETH_HLEN - \
 					 VLAN_HLEN)
-#define ENETSW_FRAG_SIZE(x)		(SKB_DATA_ALIGN(NET_SKB_PAD + x + \
+#define ENETSW_RX_PAD			192
+#define ENETSW_FRAG_SIZE(x)		(SKB_DATA_ALIGN(ENETSW_RX_PAD + x + \
 					 SKB_DATA_ALIGN(sizeof(struct skb_shared_info))))
 
 /* default number of descriptor */
-#define ENETSW_DEF_RX_DESC		64
-#define ENETSW_DEF_TX_DESC		32
-#define ENETSW_DEF_CPY_BREAK		128
+#define ENETSW_DEF_RX_DESC		256
+#define ENETSW_DEF_TX_DESC		256
+#define ENETSW_DEF_CPY_BREAK		256
 
 /* maximum burst len for dma (4 bytes unit) */
 #define ENETSW_DMA_MAXBURST		8
@@ -227,6 +229,18 @@ struct bcm6368_enetsw {
 
 	/* platform device reference */
 	struct platform_device *pdev;
+
+	/* Open-source BCM63168/BCM63268 FAP0 hardware offload state */
+	bool fap_active;
+	void __iomem *fap_ctrl;
+	volatile struct fap_psm_shared *fap_psm;
+	void *fap_fw_cpu;
+	u32 fap_fw_phys;
+	int fap_irq;
+	dma_addr_t *fap_rx_dma;
+	dma_addr_t *fap_tx_dma;
+	u16 *fap_tx_len;
+	struct proc_dir_entry *fap_proc;
 };
 
 static inline void dma_writel(struct bcm6368_enetsw *priv, u32 val, u32 off)
@@ -280,7 +294,7 @@ static int bcm6368_enetsw_refill_rx(struct net_device *ndev, bool napi_mode)
 			if (unlikely(!buf))
 				break;
 
-			p = dma_map_single(dev, buf + NET_SKB_PAD,
+			p = dma_map_single(dev, buf + ENETSW_RX_PAD,
 					   priv->rx_buf_size, DMA_FROM_DEVICE);
 			if (unlikely(dma_mapping_error(dev, p))) {
 				skb_free_frag(buf);
@@ -407,7 +421,7 @@ static int bcm6368_enetsw_receive_queue(struct net_device *ndev, int budget)
 
 			dma_sync_single_for_cpu(dev, desc->address,
 						len, DMA_FROM_DEVICE);
-			memcpy(nbuf + NET_SKB_PAD, buf + NET_SKB_PAD, len);
+			memcpy(nbuf + ENETSW_RX_PAD, buf + ENETSW_RX_PAD, len);
 			dma_sync_single_for_device(dev, desc->address,
 						   len, DMA_FROM_DEVICE);
 			buf = nbuf;
@@ -426,7 +440,7 @@ static int bcm6368_enetsw_receive_queue(struct net_device *ndev, int budget)
 			continue;
 		}
 
-		skb_reserve(skb, NET_SKB_PAD);
+		skb_reserve(skb, ENETSW_RX_PAD);
 		skb_put(skb, len);
 		ndev->stats.rx_packets++;
 		ndev->stats.rx_bytes += len;
@@ -482,8 +496,9 @@ static int bcm6368_enetsw_tx_reclaim(struct net_device *ndev, int force,
 
 		skb = priv->tx_skb[priv->tx_dirty_desc];
 		priv->tx_skb[priv->tx_dirty_desc] = NULL;
-		dma_unmap_single(dev, desc->address, skb->len,
-				 DMA_TO_DEVICE);
+		if (skb)
+			dma_unmap_single(dev, desc->address, skb->len,
+					 DMA_TO_DEVICE);
 
 		priv->tx_dirty_desc++;
 		if (priv->tx_dirty_desc == priv->tx_ring_size)
@@ -491,6 +506,9 @@ static int bcm6368_enetsw_tx_reclaim(struct net_device *ndev, int force,
 		priv->tx_desc_count++;
 
 		spin_unlock(&priv->tx_lock);
+
+		if (!skb)
+			continue;
 
 		if (desc->len_stat & DMADESC_UNDER_MASK)
 			ndev->stats.tx_errors++;
@@ -509,6 +527,595 @@ static int bcm6368_enetsw_tx_reclaim(struct net_device *ndev, int force,
 }
 
 /*
+ * Open-source FAP0 TX completion reclaim via Hardware DQM Q3 (zero eth0 TX IRQs!)
+ */
+static int bcm6368_enetsw_fap_tx_reclaim(struct net_device *ndev, int budget)
+{
+	struct bcm6368_enetsw *priv = netdev_priv(ndev);
+	struct device *dev = &priv->pdev->dev;
+	void __iomem *fap = priv->fap_ctrl;
+	unsigned int bytes = 0;
+	int released = 0;
+
+	spin_lock(&priv->tx_lock);
+	while (ioread32be(fap + FAP_DQM_NOT_EMPTY) & BIT(FAP_DQM_Q_TX_DONE)) {
+		u32 cookie = ioread32be(fap + FAP_DQMQ_DATA0(FAP_DQM_Q_TX_DONE)) & (priv->tx_ring_size - 1);
+		u32 status = ioread32be(fap + FAP_DQMQ_DATA1(FAP_DQM_Q_TX_DONE));
+		struct sk_buff *skb = priv->tx_skb[cookie];
+
+		if (unlikely(!skb))
+			continue;
+		priv->tx_skb[cookie] = NULL;
+		dma_unmap_single(dev, priv->fap_tx_dma[cookie],
+				 priv->fap_tx_len[cookie], DMA_TO_DEVICE);
+		priv->tx_desc_count++;
+		if (status & DMADESC_UNDER_MASK)
+			ndev->stats.tx_errors++;
+		bytes += skb->len;
+		napi_consume_skb(skb, budget);
+		released++;
+	}
+	if (released) {
+		netdev_completed_queue(ndev, released, bytes);
+		if (netif_queue_stopped(ndev) && priv->tx_desc_count >= 16) {
+			iowrite32be(BIT(FAP_DQM_Q_RX_DELIVER), fap + FAP_DQM_MIPS_NE_MSK);
+			netif_wake_queue(ndev);
+		}
+	}
+	spin_unlock(&priv->tx_lock);
+	return released;
+}
+
+int bcm63268_run_b43_tx_bypass(struct sk_buff *skb);
+
+static int bcm6368_enetsw_fap_poll(struct napi_struct *napi, int budget)
+{
+	struct bcm6368_enetsw *priv = container_of(napi, struct bcm6368_enetsw, napi);
+	struct net_device *ndev = priv->net_dev;
+	struct device *dev = &priv->pdev->dev;
+	void __iomem *fap = priv->fap_ctrl;
+	struct list_head rx_list;
+	struct sk_buff *skb;
+	int processed = 0, wfd_enqueued = 0;
+
+	INIT_LIST_HEAD(&rx_list);
+
+	/* Reclaim any completed TX skbs for free while we are in NAPI */
+	bcm6368_enetsw_fap_tx_reclaim(ndev, budget);
+
+	while (processed < budget &&
+	       (ioread32be(fap + FAP_DQM_NOT_EMPTY) & BIT(FAP_DQM_Q_RX_DELIVER))) {
+		u32 w0 = ioread32be(fap + FAP_DQMQ_DATA0(FAP_DQM_Q_RX_DELIVER));
+		u32 w1 = ioread32be(fap + FAP_DQMQ_DATA1(FAP_DQM_Q_RX_DELIVER));
+		u32 bidx = w0 & (priv->rx_ring_size - 1);
+		unsigned int len = w0 >> 16;
+		unsigned char *buf = priv->rx_buf[bidx];
+		dma_addr_t dma_addr = priv->fap_rx_dma[bidx];
+		unsigned int frag_size;
+		unsigned int sync_extra = (w1 & FAP_RX_FLAG_WFD) ? ((w1 >> 8) & 0xFFU) : 0;
+		unsigned int pad_off = ENETSW_RX_PAD + sync_extra;
+		bool wfd_clean = false;
+
+		processed++;
+
+		if (unlikely(len == 0 || len > priv->rx_buf_size)) {
+			ndev->stats.rx_dropped++;
+			iowrite32be(bidx, fap + FAP_DQMQ_DATA0(FAP_DQM_Q_RX_RECYCLE));
+			iowrite32be(0, fap + FAP_DQMQ_DATA1(FAP_DQM_Q_RX_RECYCLE));
+			continue;
+		}
+
+		if (len < priv->copybreak) {
+			unsigned int nfrag_size = ENETSW_FRAG_SIZE(len + sync_extra);
+			unsigned char *nbuf = napi_alloc_frag(nfrag_size);
+
+			if (unlikely(!nbuf)) {
+				ndev->stats.rx_dropped++;
+				iowrite32be(bidx, fap + FAP_DQMQ_DATA0(FAP_DQM_Q_RX_RECYCLE));
+				iowrite32be(0, fap + FAP_DQMQ_DATA1(FAP_DQM_Q_RX_RECYCLE));
+				continue;
+			}
+			dma_sync_single_for_cpu(dev, dma_addr, len + sync_extra, DMA_FROM_DEVICE);
+			memcpy(nbuf + pad_off, buf + pad_off, len);
+			dma_sync_single_for_device(dev, dma_addr, len + sync_extra, DMA_FROM_DEVICE);
+			/* Recycle buffer immediately to FAP0 via DQM Q2 */
+			iowrite32be(bidx, fap + FAP_DQMQ_DATA0(FAP_DQM_Q_RX_RECYCLE));
+			iowrite32be(0, fap + FAP_DQMQ_DATA1(FAP_DQM_Q_RX_RECYCLE));
+			buf = nbuf;
+			frag_size = nfrag_size;
+		} else {
+			unsigned char *nbuf = napi_alloc_frag(priv->rx_frag_size);
+			dma_addr_t ndma;
+
+			if (unlikely(!nbuf)) {
+				ndev->stats.rx_dropped++;
+				iowrite32be(bidx, fap + FAP_DQMQ_DATA0(FAP_DQM_Q_RX_RECYCLE));
+				iowrite32be(0, fap + FAP_DQMQ_DATA1(FAP_DQM_Q_RX_RECYCLE));
+				continue;
+			}
+			ndma = dma_map_single(dev, nbuf + ENETSW_RX_PAD,
+					      priv->rx_buf_size, DMA_FROM_DEVICE);
+			if (unlikely(dma_mapping_error(dev, ndma))) {
+				skb_free_frag(nbuf);
+				ndev->stats.rx_dropped++;
+				iowrite32be(bidx, fap + FAP_DQMQ_DATA0(FAP_DQM_Q_RX_RECYCLE));
+				iowrite32be(0, fap + FAP_DQMQ_DATA1(FAP_DQM_Q_RX_RECYCLE));
+				continue;
+			}
+			if (w1 & FAP_RX_FLAG_WFD)
+				dma_sync_single_for_cpu(dev, dma_addr, 96 + sync_extra, DMA_FROM_DEVICE);
+			dma_unmap_single(dev, dma_addr, priv->rx_buf_size, DMA_FROM_DEVICE);
+			priv->rx_buf[bidx] = nbuf;
+			priv->fap_rx_dma[bidx] = ndma;
+			priv->fap_psm->rx_pool_phys[bidx] = (u32)ndma;
+			wmb();
+			iowrite32be(bidx, fap + FAP_DQMQ_DATA0(FAP_DQM_Q_RX_RECYCLE));
+			iowrite32be(0, fap + FAP_DQMQ_DATA1(FAP_DQM_Q_RX_RECYCLE));
+			frag_size = priv->rx_frag_size;
+			wfd_clean = true;
+		}
+
+		skb = napi_build_skb(buf, frag_size);
+		if (unlikely(!skb)) {
+			skb_free_frag(buf);
+			ndev->stats.rx_dropped++;
+			continue;
+		}
+		skb_reserve(skb, pad_off);
+		skb_put(skb, len);
+		ndev->stats.rx_packets++;
+		ndev->stats.rx_bytes += len;
+
+		/* Open-Source WFD DL Fast-Path: bypass tag_brcm + br-lan + netfilter! */
+		if (w1 & FAP_RX_FLAG_WFD) {
+			u32 didx = w1 & 3U;
+			struct net_device *wdev = fap0_wfd_devs[didx];
+			if (unlikely(!wdev && didx < 2)) {
+				rcu_read_lock();
+				wdev = dev_get_by_name_rcu(&init_net, didx == 0 ? "phy1-ap0" : "phy0-ap0");
+				if (wdev && netif_running(wdev)) {
+					dev_hold(wdev);
+					fap0_wfd_devs[didx] = wdev;
+				}
+				rcu_read_unlock();
+			}
+			if (likely(wdev && netif_running(wdev))) {
+				skb->dev = wdev;
+				skb_reset_mac_header(skb);
+				skb_set_network_header(skb, ETH_HLEN);
+				skb->protocol = ((struct ethhdr *)skb->data)->h_proto;
+				skb->ip_summed = CHECKSUM_NONE;
+				if (wfd_clean)
+					skb->mark = 0xFA90C1EA; /* Payload untouched by CPU -> b43 flushes header only */
+				if (didx == 0 && bcm63268_run_b43_tx_bypass(skb)) {
+					wfd_enqueued++;
+					continue;
+				}
+				dev_queue_xmit(skb);
+				continue;
+			}
+			kfree_skb(skb);
+			continue;
+		}
+
+		list_add_tail(&skb->list, &rx_list);
+	}
+
+	if (wfd_enqueued)
+		bcm63268_run_b43_tx_bypass(NULL);
+
+	if (!list_empty(&rx_list)) {
+		list_for_each_entry(skb, &rx_list, list)
+			skb->protocol = eth_type_trans(skb, ndev);
+		netif_receive_skb_list(&rx_list);
+	}
+
+	if (processed >= budget)
+		return processed;
+
+	if (likely(napi_complete_done(napi, processed))) {
+		/* Clear & re-enable FAP0 Host DQM IRQ */
+		iowrite32be(BIT(FAP_DQM_Q_RX_DELIVER) | BIT(FAP_DQM_Q_TX_DONE), fap + FAP_DQM_NE_STS);
+		iowrite32be(FAP_IRQ_HOST_DQM, fap + FAP_REG_IRQ_MIPS_STS);
+		iowrite32be(BIT(FAP_DQM_Q_RX_DELIVER), fap + FAP_DQM_MIPS_NE_MSK);
+		iowrite32be(FAP_IRQ_HOST_DQM, fap + FAP_REG_IRQ_MIPS_MASK);
+
+		/* Race-free re-check if FAP0 pushed while we were completing */
+		if (ioread32be(fap + FAP_DQM_NOT_EMPTY) & BIT(FAP_DQM_Q_RX_DELIVER)) {
+			iowrite32be(0, fap + FAP_REG_IRQ_MIPS_MASK);
+			iowrite32be(0, fap + FAP_DQM_MIPS_NE_MSK);
+			napi_schedule(napi);
+		}
+	}
+
+	return processed;
+}
+
+static irqreturn_t bcm6368_enetsw_isr_fap(int irq, void *dev_id)
+{
+	struct net_device *ndev = dev_id;
+	struct bcm6368_enetsw *priv = netdev_priv(ndev);
+	void __iomem *fap = priv->fap_ctrl;
+
+	iowrite32be(0, fap + FAP_REG_IRQ_MIPS_MASK);
+	iowrite32be(0, fap + FAP_DQM_MIPS_NE_MSK);
+	iowrite32be(0xffffffff, fap + FAP_DQM_NE_STS);
+	iowrite32be(FAP_IRQ_HOST_DQM, fap + FAP_REG_IRQ_MIPS_STS);
+	napi_schedule(&priv->napi);
+	return IRQ_HANDLED;
+}
+
+static netdev_tx_t bcm6368_enetsw_fap_xmit(struct sk_buff *skb, struct net_device *ndev)
+{
+	struct bcm6368_enetsw *priv = netdev_priv(ndev);
+	struct device *dev = &priv->pdev->dev;
+	void __iomem *fap = priv->fap_ctrl;
+	dma_addr_t p;
+	u32 slot;
+	netdev_tx_t ret;
+
+	/* Lazily reclaim completed TX buffers from DQM Q3 (zero TX IRQs!) */
+	bcm6368_enetsw_fap_tx_reclaim(ndev, 0);
+
+	spin_lock(&priv->tx_lock);
+
+	if (unlikely(!priv->tx_desc_count ||
+		     (ioread32be(fap + FAP_DQMQ_STS(FAP_DQM_Q_TX_SUBMIT)) & 0x3FFFU) == 0)) {
+		netif_stop_queue(ndev);
+		iowrite32be(BIT(FAP_DQM_Q_RX_DELIVER) | BIT(FAP_DQM_Q_TX_DONE),
+			    fap + FAP_DQM_MIPS_NE_MSK);
+		ret = NETDEV_TX_BUSY;
+		goto out_unlock;
+	}
+
+	/* pad small packets */
+	if (skb->len < (ETH_ZLEN + ETH_FCS_LEN)) {
+		int needed = (ETH_ZLEN + ETH_FCS_LEN) - skb->len;
+		if (unlikely(skb_tailroom(skb) < needed)) {
+			struct sk_buff *nskb = skb_copy_expand(skb, 0, needed, GFP_ATOMIC);
+			if (!nskb) {
+				ret = NETDEV_TX_BUSY;
+				goto out_unlock;
+			}
+			dev_kfree_skb(skb);
+			skb = nskb;
+		}
+		skb_put_zero(skb, needed);
+	}
+
+	if (likely(skb->mark == 0xFA90F457U && skb->len > 128))
+		p = dma_map_single(dev, skb->data, 128, DMA_TO_DEVICE);
+	else
+		p = dma_map_single(dev, skb->data, skb->len, DMA_TO_DEVICE);
+	if (unlikely(dma_mapping_error(dev, p))) {
+		dev_kfree_skb(skb);
+		ret = NETDEV_TX_OK;
+		goto out_unlock;
+	}
+
+	slot = priv->tx_curr_desc;
+	priv->tx_skb[slot] = skb;
+	priv->fap_tx_dma[slot] = p;
+	priv->fap_tx_len[slot] = skb->len;
+	priv->tx_curr_desc = (slot + 1U) & (priv->tx_ring_size - 1U);
+	priv->tx_desc_count--;
+
+	netdev_sent_queue(ndev, skb->len);
+
+	/* Push 2-word TX token to FAP0 Hardware DQM Q0 (< 200 ns over SMISBUS!) */
+	iowrite32be((u32)p, fap + FAP_DQMQ_DATA0(FAP_DQM_Q_TX_SUBMIT));
+	iowrite32be(((u32)skb->len << 16) | slot, fap + FAP_DQMQ_DATA1(FAP_DQM_Q_TX_SUBMIT));
+
+	if (priv->tx_desc_count < 8) {
+		netif_stop_queue(ndev);
+		iowrite32be(BIT(FAP_DQM_Q_RX_DELIVER) | BIT(FAP_DQM_Q_TX_DONE),
+			    fap + FAP_DQM_MIPS_NE_MSK);
+	}
+
+	ndev->stats.tx_bytes += skb->len;
+	ndev->stats.tx_packets++;
+	ret = NETDEV_TX_OK;
+
+out_unlock:
+	spin_unlock(&priv->tx_lock);
+	return ret;
+}
+
+/*
+ * Open-Source WFD UL Direct Fast-Path (Wi-Fi -> FAP0 ENETSW TX):
+ * Prepends 6-byte brcm-legacy (wan: inner_port=0xFF) or 10-byte dual
+ * (6B brcm-legacy + 4B brcm: lan1..lan4 via extsw) Broadcom egress DSA tag
+ * and hands directly to FAP0 DQM Q0, bypassing br-lan & 2x tag_brcm!
+ */
+int bcm63268_fap_wfd_ul_xmit(struct sk_buff *skb, u8 outer_port, u8 inner_port)
+{
+	struct net_device *ndev = fap0_ndev;
+	struct bcm6368_enetsw *priv;
+	int tag_len = (inner_port < 8) ? 10 : 6;
+	u8 *p;
+
+	if (unlikely(!ndev || !netif_running(ndev)))
+		return -ENODEV;
+	priv = netdev_priv(ndev);
+	if (unlikely(!priv->fap_active))
+		return -ENODEV;
+	if (unlikely(__skb_put_padto(skb, ETH_ZLEN + tag_len, false)))
+		return -ENOMEM;
+	if (unlikely(skb_cow_head(skb, tag_len))) {
+		kfree_skb(skb);
+		return -ENOMEM;
+	}
+
+	skb_push(skb, tag_len);
+	p = skb->data;
+	memmove(p, p + tag_len, 12);
+	/* 6-byte brcm-legacy egress tag (switch0: 0x40=EGRESS, port 3=wan, port 4=extsw) */
+	p[12] = 0x88;
+	p[13] = 0x74;
+	p[14] = 0x40;
+	p[15] = 0x00;
+	p[16] = 0x00;
+	p[17] = outer_port & 0x0FU;
+	if (tag_len == 10) {
+		/* 4-byte brcm egress tag (BCM53125: lan1=0..lan4=3) */
+		p[18] = 0x20;
+		p[19] = 0x00;
+		p[20] = 0x00;
+		p[21] = (u8)(1U << (inner_port & 7U));
+	}
+
+	if (bcm6368_enetsw_fap_xmit(skb, ndev) != NETDEV_TX_OK) {
+		kfree_skb(skb);
+		return -EBUSY;
+	}
+	return 0;
+}
+EXPORT_SYMBOL_GPL(bcm63268_fap_wfd_ul_xmit);
+
+static int (*b43_wfd_rx_bypass_fn)(struct sk_buff *skb);
+static int (*b43_wfd_tx_bypass_fn)(struct sk_buff *skb);
+
+void bcm63268_register_b43_rx_bypass(int (*fn)(struct sk_buff *skb));
+int bcm63268_run_b43_rx_bypass(struct sk_buff *skb);
+void bcm63268_register_b43_tx_bypass(int (*fn)(struct sk_buff *skb));
+int bcm63268_run_b43_tx_bypass(struct sk_buff *skb);
+
+void bcm63268_register_b43_rx_bypass(int (*fn)(struct sk_buff *skb))
+{
+	WRITE_ONCE(b43_wfd_rx_bypass_fn, fn);
+}
+EXPORT_SYMBOL_GPL(bcm63268_register_b43_rx_bypass);
+
+int bcm63268_run_b43_rx_bypass(struct sk_buff *skb)
+{
+	int (*fn)(struct sk_buff *skb) = READ_ONCE(b43_wfd_rx_bypass_fn);
+	return fn ? fn(skb) : 0;
+}
+EXPORT_SYMBOL_GPL(bcm63268_run_b43_rx_bypass);
+
+void bcm63268_register_b43_tx_bypass(int (*fn)(struct sk_buff *skb))
+{
+	WRITE_ONCE(b43_wfd_tx_bypass_fn, fn);
+	if (!fn && fap0_wfd_devs[0]) {
+		dev_put(fap0_wfd_devs[0]);
+		fap0_wfd_devs[0] = NULL;
+	}
+}
+EXPORT_SYMBOL_GPL(bcm63268_register_b43_tx_bypass);
+
+int bcm63268_run_b43_tx_bypass(struct sk_buff *skb)
+{
+	int (*fn)(struct sk_buff *skb) = READ_ONCE(b43_wfd_tx_bypass_fn);
+	return fn ? fn(skb) : 0;
+}
+EXPORT_SYMBOL_GPL(bcm63268_run_b43_tx_bypass);
+
+static int bcm6368_fap_start(struct net_device *ndev)
+{
+	struct bcm6368_enetsw *priv = netdev_priv(ndev);
+	struct device *dev = &priv->pdev->dev;
+	struct device_node *ic;
+	struct irq_domain *dom;
+	void __iomem *perf_clk, *perf_rst, *timr_ctl, *misc_iddq;
+	u32 val;
+	int i, q;
+
+	if (!of_machine_is_compatible("brcm,bcm63268"))
+		return -ENODEV;
+	if (priv->rx_ring_size != 256 || priv->tx_ring_size != 256)
+		return -EINVAL;
+
+	priv->fap_rx_dma = kcalloc(priv->rx_ring_size, sizeof(dma_addr_t), GFP_KERNEL);
+	priv->fap_tx_dma = kcalloc(priv->tx_ring_size, sizeof(dma_addr_t), GFP_KERNEL);
+	priv->fap_tx_len = kcalloc(priv->tx_ring_size, sizeof(u16), GFP_KERNEL);
+	priv->fap_fw_cpu = (void *)__get_free_pages(GFP_KERNEL | __GFP_ZERO, 4);
+	if (!priv->fap_rx_dma || !priv->fap_tx_dma || !priv->fap_tx_len || !priv->fap_fw_cpu)
+		goto err_mem;
+
+	perf_clk  = ioremap(FAP_PERF_BLK_ENABLES, 4);
+	perf_rst  = ioremap(FAP_PERF_SOFTRESETB, 4);
+	timr_ctl  = ioremap(FAP_TIMR_CLK_RST_CTL, 4);
+	misc_iddq = ioremap(FAP_MISC_IDDQ_CTRL, 4);
+	if (!perf_clk || !perf_rst || !timr_ctl || !misc_iddq)
+		goto err_mem;
+
+	/* Power up & clock FAP0 + enable SMISBUS */
+	val = ioread32be(misc_iddq);
+	iowrite32be(val & ~FAP_MISC_IDDQ_BIT, misc_iddq);
+	val = ioread32be(timr_ctl);
+	iowrite32be(val | FAP1_PLL_CLKEN_BIT, timr_ctl);
+	val = ioread32be(perf_clk);
+	iowrite32be(val | FAP0_CLK_EN_BIT, perf_clk);
+	udelay(100);
+
+	*(volatile u32 *)FAP_MIPS_SMISB_CTRL = FAP_SMISB_CTRL_VAL;
+	wmb();
+
+	val = ioread32be(perf_rst);
+	iowrite32be(val & ~FAP0_SOFT_RST_BIT, perf_rst);
+	udelay(100);
+	iowrite32be(val | FAP0_SOFT_RST_BIT, perf_rst);
+	udelay(200);
+
+	iounmap(perf_clk);
+	iounmap(perf_rst);
+	iounmap(timr_ctl);
+	iounmap(misc_iddq);
+
+	priv->fap_ctrl = ioremap(FAP0_CTRL_PHYS, 0x4000);
+	priv->fap_psm  = (volatile struct fap_psm_shared *)ioremap(FAP0_QSM_SHM_PHYS, 0x6000);
+	if (!priv->fap_ctrl || !priv->fap_psm)
+		goto err_unmap;
+
+	/* Hold FAP0 4KEc in reset, zero QSM shared state, copy firmware to DDR2 */
+	iowrite32be(0x1, priv->fap_ctrl + FAP_REG_SOFT_RESETS);
+	iowrite32be(0x0, priv->fap_ctrl + FAP_REG_SCRATCH);
+	memset_io((void __iomem *)priv->fap_psm, 0, sizeof(struct fap_psm_shared));
+	priv->fap_fw_phys = (u32)virt_to_phys(priv->fap_fw_cpu);
+	memcpy((void *)CKSEG1ADDR((unsigned long)priv->fap_fw_cpu), fap_fw_bin, fap_fw_bin_len);
+
+	/* Setup DQM Q0..Q3 (each 128 deep x 2 words) */
+	iowrite32be((16384U << 16) | 0, priv->fap_ctrl + FAP_DQM_CFG);
+	for (q = 0; q < 4; q++) {
+		iowrite32be(1, priv->fap_ctrl + FAP_DQMQ_SIZE(q));
+		iowrite32be((256U << 16) | (q * 256U), priv->fap_ctrl + FAP_DQMQ_CFGA(q));
+		iowrite32be((128U << 16) | 1, priv->fap_ctrl + FAP_DQMQ_CFGB(q));
+	}
+	iowrite32be(0xF, priv->fap_ctrl + FAP_DQM_QUEUE_RST);
+	iowrite32be(0x0, priv->fap_ctrl + FAP_DQM_QUEUE_RST);
+
+	/* Map 4KEc ADDR1 (0x1FC00000 -> fw_phys) and ADDR2 (0x00000000 -> DDR2) */
+	iowrite32be(0xFFFF0000, priv->fap_ctrl + FAP_REG_ADDR1_MASK);
+	iowrite32be(0x1FC00000, priv->fap_ctrl + FAP_REG_ADDR1_BASE_IN);
+	iowrite32be(priv->fap_fw_phys, priv->fap_ctrl + FAP_REG_ADDR1_BASE_OUT);
+	iowrite32be(0xF8000000, priv->fap_ctrl + FAP_REG_ADDR2_MASK);
+	iowrite32be(0x00000000, priv->fap_ctrl + FAP_REG_ADDR2_BASE_IN);
+	iowrite32be(0x00000000, priv->fap_ctrl + FAP_REG_ADDR2_BASE_OUT);
+	wmb();
+
+	/* Release FAP0 4KEc from reset and verify boot */
+	iowrite32be(0x0, priv->fap_ctrl + FAP_REG_SOFT_RESETS);
+	for (i = 0; i < 100; i++) {
+		if (priv->fap_psm->magic == FAP_PSM_MAGIC)
+			break;
+		udelay(100);
+	}
+	if (priv->fap_psm->magic != FAP_PSM_MAGIC) {
+		dev_warn(dev, "FAP0 failed to boot (magic=0x%08x), using host fallback\n",
+			 priv->fap_psm->magic);
+		goto err_unmap;
+	}
+
+	/* Map FAP0 Host IRQ 24 */
+	ic = of_find_compatible_node(NULL, NULL, "brcm,bcm6345-l1-intc");
+	dom = ic ? irq_find_host(ic) : NULL;
+	of_node_put(ic);
+	if (!dom)
+		goto err_unmap;
+	priv->fap_irq = irq_create_mapping(dom, FAP0_HWIRQ);
+	if (!priv->fap_irq ||
+	    request_irq(priv->fap_irq, bcm6368_enetsw_isr_fap, 0, "fap0_enetsw", ndev))
+		goto err_unmap;
+
+	/* Hand over pre-filled RX pool & ring addresses to FAP0 */
+	for (i = 0; i < priv->rx_ring_size; i++) {
+		priv->fap_rx_dma[i] = priv->rx_desc_cpu[i].address;
+		priv->fap_psm->rx_pool_phys[i] = (u32)priv->rx_desc_cpu[i].address;
+	}
+	priv->fap_psm->rx_desc_phys = (u32)priv->rx_desc_dma;
+	priv->fap_psm->tx_desc_phys = (u32)priv->tx_desc_dma;
+	priv->fap_psm->rx_ring_size = priv->rx_ring_size;
+	priv->fap_psm->tx_ring_size = priv->tx_ring_size;
+	priv->fap_psm->rx_buf_size  = priv->rx_buf_size;
+	priv->fap_psm->rx_chan      = priv->rx_chan;
+	priv->fap_psm->tx_chan      = priv->tx_chan;
+	wmb();
+
+	/* Enable FAP0 ENETSW IU-DMA offload mode! */
+	priv->fap_psm->mode = 1;
+	wmb();
+	for (i = 0; i < 100; i++) {
+		if (priv->fap_psm->cmd_ack == 1)
+			break;
+		udelay(100);
+	}
+	if (priv->fap_psm->cmd_ack != 1) {
+		dev_warn(dev, "FAP0 did not ack ENETSW mode, using host fallback\n");
+		free_irq(priv->fap_irq, ndev);
+		goto err_unmap;
+	}
+
+	priv->fap_active = true;
+	wmb();
+
+	/* Enable FAP0 DQM Q1 IRQ (Host RX) — eth0 RX & TX IRQs remain MASKED! */
+	iowrite32be(0xffffffff, priv->fap_ctrl + FAP_DQM_NE_STS);
+	iowrite32be(BIT(FAP_DQM_Q_RX_DELIVER), priv->fap_ctrl + FAP_DQM_MIPS_NE_MSK);
+	iowrite32be(FAP_IRQ_HOST_DQM, priv->fap_ctrl + FAP_REG_IRQ_MIPS_STS);
+	iowrite32be(FAP_IRQ_HOST_DQM, priv->fap_ctrl + FAP_REG_IRQ_MIPS_MASK);
+
+	fap0_proc_psm = priv->fap_psm;
+	dev_info(dev, "Open-source FAP0 400MHz ENETSW IU-DMA + Hardware NAT offload ACTIVE (irq=%d, 0 eth0 IRQs!)\n",
+		 priv->fap_irq);
+	return 0;
+
+err_unmap:
+	if (priv->fap_ctrl) {
+		iowrite32be(0x1, priv->fap_ctrl + FAP_REG_SOFT_RESETS);
+		iounmap(priv->fap_ctrl);
+		priv->fap_ctrl = NULL;
+	}
+	if (priv->fap_psm) {
+		iounmap((void __iomem *)priv->fap_psm);
+		priv->fap_psm = NULL;
+	}
+err_mem:
+	if (priv->fap_fw_cpu) {
+		free_pages((unsigned long)priv->fap_fw_cpu, 4);
+		priv->fap_fw_cpu = NULL;
+	}
+	kfree(priv->fap_rx_dma); priv->fap_rx_dma = NULL;
+	kfree(priv->fap_tx_dma); priv->fap_tx_dma = NULL;
+	kfree(priv->fap_tx_len); priv->fap_tx_len = NULL;
+	return -EIO;
+}
+
+static void bcm6368_fap_stop(struct net_device *ndev)
+{
+	struct bcm6368_enetsw *priv = netdev_priv(ndev);
+
+	if (!priv->fap_active)
+		return;
+	priv->fap_active = false;
+	fap0_proc_psm = NULL;
+	if (fap0_wfd_devs[0]) {
+		dev_put(fap0_wfd_devs[0]);
+		fap0_wfd_devs[0] = NULL;
+	}
+	if (fap0_wfd_devs[1]) {
+		dev_put(fap0_wfd_devs[1]);
+		fap0_wfd_devs[1] = NULL;
+	}
+	iowrite32be(0, priv->fap_ctrl + FAP_REG_IRQ_MIPS_MASK);
+	iowrite32be(0, priv->fap_ctrl + FAP_DQM_MIPS_NE_MSK);
+	if (priv->fap_irq)
+		free_irq(priv->fap_irq, ndev);
+	priv->fap_psm->mode = 0;
+	wmb();
+	udelay(200);
+	iowrite32be(0x1, priv->fap_ctrl + FAP_REG_SOFT_RESETS);
+	iounmap(priv->fap_ctrl);
+	iounmap((void __iomem *)priv->fap_psm);
+	free_pages((unsigned long)priv->fap_fw_cpu, 4);
+	kfree(priv->fap_rx_dma);
+	kfree(priv->fap_tx_dma);
+	kfree(priv->fap_tx_len);
+	priv->fap_ctrl = NULL;
+	priv->fap_psm = NULL;
+	priv->fap_fw_cpu = NULL;
+}
+
+/*
  * poll func, called by network core
  */
 static int bcm6368_enetsw_poll(struct napi_struct *napi, int budget)
@@ -516,6 +1123,9 @@ static int bcm6368_enetsw_poll(struct napi_struct *napi, int budget)
 	struct bcm6368_enetsw *priv = container_of(napi, struct bcm6368_enetsw, napi);
 	struct net_device *ndev = priv->net_dev;
 	int rx_work_done;
+
+	if (likely(priv->fap_active))
+		return bcm6368_enetsw_fap_poll(napi, budget);
 
 	/* ack interrupts */
 	dmac_writel(priv, DMAC_IR_PKTDONE_MASK,
@@ -579,6 +1189,9 @@ bcm6368_enetsw_start_xmit(struct sk_buff *skb, struct net_device *ndev)
 	netdev_tx_t ret;
 	dma_addr_t p;
 
+	if (likely(priv->fap_active))
+		return bcm6368_enetsw_fap_xmit(skb, ndev);
+
 	/* lock against tx reclaim */
 	spin_lock(&priv->tx_lock);
 
@@ -612,7 +1225,10 @@ bcm6368_enetsw_start_xmit(struct sk_buff *skb, struct net_device *ndev)
 	}
 
 	/* fill descriptor */
-	p = dma_map_single(dev, skb->data, skb->len, DMA_TO_DEVICE);
+	if (likely(skb->mark == 0xFA90F457U && skb->len > 128))
+		p = dma_map_single(dev, skb->data, 128, DMA_TO_DEVICE);
+	else
+		p = dma_map_single(dev, skb->data, skb->len, DMA_TO_DEVICE);
 	if (unlikely(dma_mapping_error(dev, p))) {
 		dev_kfree_skb(skb);
 		ret = NETDEV_TX_OK;
@@ -811,10 +1427,13 @@ static int bcm6368_enetsw_open(struct net_device *ndev)
 	/* make sure we enable napi before rx interrupt  */
 	napi_enable(&priv->napi);
 
-	dmac_writel(priv, DMAC_IR_PKTDONE_MASK,
-		    DMAC_IRMASK_REG, priv->rx_chan);
-	dmac_writel(priv, DMAC_IR_PKTDONE_MASK,
-		    DMAC_IRMASK_REG, priv->tx_chan);
+	/* Activate Open-Source FAP0 400MHz ENETSW Offload when enabled via /proc/fap0 */
+	if (!fap0_want_active || bcm6368_fap_start(ndev) != 0) {
+		dmac_writel(priv, DMAC_IR_PKTDONE_MASK,
+			    DMAC_IRMASK_REG, priv->rx_chan);
+		dmac_writel(priv, DMAC_IR_PKTDONE_MASK,
+			    DMAC_IRMASK_REG, priv->tx_chan);
+	}
 
 	netif_carrier_on(ndev);
 	netif_start_queue(ndev);
@@ -866,6 +1485,7 @@ static int bcm6368_enetsw_stop(struct net_device *ndev)
 
 	netif_stop_queue(ndev);
 	napi_disable(&priv->napi);
+	bcm6368_fap_stop(ndev);
 	timer_delete_sync(&priv->rx_timeout);
 
 	/* mask all interrupts */
@@ -1090,7 +1710,7 @@ static int bcm6368_enetsw_probe(struct platform_device *pdev)
 	ndev->min_mtu = ETH_ZLEN;
 	ndev->mtu = ETH_DATA_LEN;
 	ndev->max_mtu = ENETSW_MAX_MTU;
-	netif_napi_add_weight(ndev, &priv->napi, bcm6368_enetsw_poll, 16);
+	netif_napi_add_weight(ndev, &priv->napi, bcm6368_enetsw_poll, 64);
 
 	ret = devm_register_netdev(dev, ndev);
 	if (ret) {
@@ -1099,6 +1719,9 @@ static int bcm6368_enetsw_probe(struct platform_device *pdev)
 	}
 
 	netif_carrier_off(ndev);
+
+	fap0_ndev = ndev;
+	priv->fap_proc = proc_create("fap0", 0644, NULL, &fap0_proc_ops);
 
 	dev_info(dev, "%s at 0x%px, IRQ %d\n", ndev->name, priv->dma_base, ndev->irq);
 
