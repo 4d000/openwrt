@@ -1,0 +1,51 @@
+--- a/b43-next/main.c
++++ b/b43-next/main.c
+@@ -6293,7 +6293,7 @@ static int b43_phy_versioning(struct b43
+ 		    radio_id != 0x2057)
+ 			unsupported = 1;
+ 		if (radio_id == 0x2057 &&
+-		    !(radio_rev == 8 || radio_rev == 9 ||
++		    !(radio_rev == 8 || radio_rev == 9 || radio_rev == 12 ||
+ 		      radio_rev == 14))
+ 			unsupported = 1;
+ 		break;
+--- a/b43-next/radio_2057.c
++++ b/b43-next/radio_2057.c
+@@ -847,7 +847,7 @@ void r2057_upload_inittabs(struct b43_wl
+ 		} else if (phy->radio_rev == 7) {
+ 			table = r2057_rev7_init[0];
+ 			size = ARRAY_SIZE(r2057_rev7_init);
+-		} else if (phy->radio_rev == 8) {
++		} else if (phy->radio_rev == 8 || phy->radio_rev == 12) {
+ 			/* BCM6362 single-die 2.4 GHz. */
+ 			table = r2057_rev8_init[0];
+ 			size = ARRAY_SIZE(r2057_rev8_init);
+@@ -901,7 +901,7 @@ void r2057_get_chantabent_rev7(struct b4
+ 		if (phy->radio_rev == 5) {
+ 			e_r7_2g = b43_nphy_chantab_phy_rev8_radio_rev5;
+ 			len = ARRAY_SIZE(b43_nphy_chantab_phy_rev8_radio_rev5);
+-		} else if (phy->radio_rev == 8) {
++		} else if (phy->radio_rev == 8 || phy->radio_rev == 12) {
+ 			e_r7_2g = b43_nphy_chantab_phy_rev8_radio_rev8;
+ 			len = ARRAY_SIZE(b43_nphy_chantab_phy_rev8_radio_rev8);
+ 		}
+--- a/b43-next/tables_nphy.c
++++ b/b43-next/tables_nphy.c
+@@ -3702,7 +3702,7 @@ const u16 *b43_nphy_get_tx_gain_table(st
+ 		case 8:
+ 			if (phy->radio_rev == 5)
+ 				return b43_ntab_tx_gain_ipa_2057_rev5_2g;
+-			if (phy->radio_rev == 8)
++			if (phy->radio_rev == 8 || phy->radio_rev == 12)
+ 				return b43_ntab_tx_gain_ipa_2057_rev8_2g;
+ 			break;
+ 		case 6:
+@@ -3801,7 +3801,7 @@ const s16 *b43_nphy_get_ipa_gain_table(s
+ 				return b43_ntab_rf_pwr_offset_2057_rev9_2g;
+ 			break;
+ 		case 8:
+-			if (phy->radio_rev == 8)
++			if (phy->radio_rev == 8 || phy->radio_rev == 12)
+ 				return b43_ntab_rf_pwr_offset_2057_rev8_2g;
+ 			break;
+ 		}

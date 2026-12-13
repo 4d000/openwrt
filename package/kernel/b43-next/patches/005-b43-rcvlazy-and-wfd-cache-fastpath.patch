@@ -1,0 +1,24 @@
+--- a/b43-next/main.c
++++ b/b43-next/main.c
+@@ -116,6 +116,8 @@ static bool modparam_tx_in_irq = true;
+ module_param_named(tx_in_irq, modparam_tx_in_irq, bool, 0644);
+ MODULE_PARM_DESC(tx_in_irq, "Run TX refill inline in IRQ thread after RX/TX status delivery (default 1)");
+ MODULE_PARM_DESC(nohwcrypt, "Disable hardware encryption.");
++
++extern int bcm63268_run_b43_rx_bypass(struct sk_buff *skb);
+ 
+ static int modparam_hwtkip;
+ module_param_named(hwtkip, modparam_hwtkip, int, 0444);
+@@ -2785,8 +2787,11 @@ static void b43_rx_deliver(struct b43_wl *wl)
+ 	while ((skb = skb_dequeue(&wl->txstatus_queue)))
+ 		ieee80211_tx_status_skb(wl->hw, skb);
+ 	rcu_read_lock();
+-	while ((skb = skb_dequeue(&wl->rx_queue)))
++	while ((skb = skb_dequeue(&wl->rx_queue))) {
++		if (bcm63268_run_b43_rx_bypass(skb))
++			continue;
+ 		ieee80211_rx_list(wl->hw, NULL, skb, &list);
++	}
+ 	rcu_read_unlock();
+ 	netif_receive_skb_list(&list);
+ 	local_bh_enable();

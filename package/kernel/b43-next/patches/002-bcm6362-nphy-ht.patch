@@ -1,0 +1,20 @@
+--- a/b43-next/main.c
++++ b/b43-next/main.c
+@@ -6616,6 +6616,7 @@ static const struct {
+ 	u8 phy_rev;
+ 	u8 radio_rev;
+ } b43_nphy_ht_cores[] = {
++	{ 8, 12 },	/* BCM63168 / BCM6362 */
+ 	{ 16, 9 },	/* BCM43227 */
+ 	{ 17, 14 },	/* BCM43217 */
+ };
+@@ -6813,7 +6814,8 @@ static int b43_phy_versioning(struct b43_wldev *dev)
+ 	phy->analog = analog_type;
+ 	phy->type = phy_type;
+ 	phy->rev = phy_rev;
+-	phy->nphy_ht = core_rev == 30 && phy_type == B43_PHYTYPE_N &&
++	phy->nphy_ht = (core_rev == 30 || core_rev == 22) &&
++		       phy_type == B43_PHYTYPE_N &&
+ 		       b43_nphy_ht_core(phy_rev, radio_rev);
+ 
+ 	return 0;

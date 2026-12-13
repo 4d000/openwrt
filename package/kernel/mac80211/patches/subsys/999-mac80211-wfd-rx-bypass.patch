@@ -1,0 +1,80 @@
+--- a/net/mac80211/rx.c
++++ b/net/mac80211/rx.c
+@@ -43,6 +43,8 @@
+ #include "wme.h"
+ #include "rate.h"
+ 
++extern int bcm63268_run_b43_rx_bypass(struct sk_buff *skb);
++
+ /*
+  * monitor mode reception
+  *
+@@ -2789,6 +2791,10 @@ static void ieee80211_deliver_skb_to_local_stack(struct sk_buff *skb,
+ 			ether_addr_copy(ehdr->h_dest, sdata->vif.addr);
+ 
+ 		/* deliver to local stack */
++		if (likely(skb->protocol == htons(ETH_P_IP)) &&
++		    bcm63268_run_b43_rx_bypass(skb))
++			return;
++
+ 		if (rx->list)
+ 			list_add_tail(&skb->list, rx->list);
+ 		else
+@@ -4278,6 +4284,57 @@ static void ieee80211_rx_handlers(struct ieee80211_rx_data *rx,
+ 			goto rxh_next;
+ 		}
+ 
++		/*
++		 * Post-reorder WFD UL ultra-fast path:
++		 * Runs AFTER ieee80211_rx_h_check_dup() and ieee80211_rx_reorder_ampdu()
++		 * so Block Ack sequencing is 100% preserved, while skipping all 9 heavy
++		 * mac80211 RX handlers for hardware-decrypted ToDS=1 QoS IPv4 data frames.
++		 */
++		if (likely(rx->sta && rx->link_sta &&
++			   rx->sdata->vif.type == NL80211_IFTYPE_AP &&
++			   !skb_is_nonlinear(skb) && skb->len >= 74)) {
++			struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)skb->data;
++			__le16 fc = hdr->frame_control;
++			const __le16 mask = cpu_to_le16(IEEE80211_FCTL_FTYPE |
++							IEEE80211_FCTL_STYPE |
++							IEEE80211_FCTL_TODS |
++							IEEE80211_FCTL_FROMDS |
++							IEEE80211_FCTL_MOREFRAGS |
++							IEEE80211_FCTL_PM);
++			const __le16 want = cpu_to_le16(IEEE80211_FTYPE_DATA |
++							IEEE80211_STYPE_QOS_DATA |
++							IEEE80211_FCTL_TODS);
++			if (likely((fc & mask) == want && !(skb->data[24] & 0x80))) {
++				struct ieee80211_rx_status *status = IEEE80211_SKB_RXCB(skb);
++				unsigned int iv_len = 0, mic_len = 0;
++				bool ok = true;
++				if (ieee80211_has_protected(fc)) {
++					struct ieee80211_key *ptk = rcu_dereference(rx->sta->ptk[rx->sta->ptk_idx]);
++					if (likely((status->flag & RX_FLAG_DECRYPTED) &&
++						   ptk && ptk->conf.cipher == WLAN_CIPHER_SUITE_CCMP)) {
++						iv_len = (status->flag & RX_FLAG_IV_STRIPPED) ? 0 : 8;
++						mic_len = (status->flag & RX_FLAG_MIC_STRIPPED) ? 0 : 8;
++					} else {
++						ok = false;
++					}
++				}
++				if (likely(ok && skb->len >= 26 + iv_len + 8 + 40 + mic_len)) {
++					const u8 *llc = skb->data + 26 + iv_len;
++					if (likely(llc[0] == 0xAA && llc[1] == 0xAA && llc[2] == 0x03 &&
++						   llc[3] == 0x00 && llc[4] == 0x00 && llc[5] == 0x00 &&
++						   llc[6] == 0x08 && llc[7] == 0x00)) {
++						skb->dev = rx->sdata->dev;
++						skb->mark = 0xFA908000U | (iv_len << 4) | mic_len;
++						if (bcm63268_run_b43_rx_bypass(skb)) {
++							rx->link_sta->rx_stats.last_rx = jiffies;
++							continue;
++						}
++						skb->mark = 0;
++					}
++				}
++			}
++		}
++
+ 		CALL_RXH(ieee80211_rx_h_check_more_data);
+ 		CALL_RXH(ieee80211_rx_h_uapsd_and_pspoll);
+ 		CALL_RXH(ieee80211_rx_h_sta_process);

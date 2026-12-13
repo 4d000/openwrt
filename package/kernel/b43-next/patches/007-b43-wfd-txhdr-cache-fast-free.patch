@@ -1,0 +1,209 @@
+--- a/b43-next/b43.h
++++ b/b43-next/b43.h
+@@ -1220,6 +1220,12 @@ struct b43_wl {
+ 		u64 ccmp_pn;
+ 		struct ieee80211_key_conf *hw_key;
+ 		struct ieee80211_tx_info tx_info;
++		bool txhdr_valid;
++		u16 txhdr_len;
++		__le16 txhdr_dur;
++		unsigned long last_refresh;
++		u8 txhdr[128];
+ 	} wfd_tx_cache;
++	struct work_struct rx_work;
+ 	/* Whether a station has a ps_release waiting, see struct b43_sta. */
+ 	atomic_t ps_release;
+--- a/b43-next/main.c
++++ b/b43-next/main.c
+@@ -2784,27 +2784,72 @@
+  */
++static bool modparam_rx_on_cpu0 = true;
++module_param_named(rx_on_cpu0, modparam_rx_on_cpu0, bool, 0644);
++MODULE_PARM_DESC(rx_on_cpu0, "Offload mac80211 RX delivery to CPU0 on 2-CPU SMP (default 1)");
++
++static void b43_rx_work_fn(struct work_struct *work)
++{
++	struct b43_wl *wl = container_of(work, struct b43_wl, rx_work);
++	struct sk_buff *skb;
++	int slice;
++
++	/*
++	 * Process at most 32 RX frames per local_bh_disable() slice so CPU0
++	 * yields to FAP0 NAPI (NET_RX_SOFTIRQ) return TCP ACKs during heavy
++	 * 5 GHz upload instead of starving them for 200+ ms.
++	 */
++	for (slice = 0; slice < 8 && !skb_queue_empty(&wl->rx_queue); slice++) {
++		struct sk_buff_head batch;
++		LIST_HEAD(list);
++		unsigned long flags;
++		int budget = 32;
++
++		__skb_queue_head_init(&batch);
++		spin_lock_irqsave(&wl->rx_queue.lock, flags);
++		while (budget-- > 0 && (skb = __skb_dequeue(&wl->rx_queue)))
++			__skb_queue_tail(&batch, skb);
++		spin_unlock_irqrestore(&wl->rx_queue.lock, flags);
++		if (skb_queue_empty(&batch))
++			break;
++
++		local_bh_disable();
++		rcu_read_lock();
++		while ((skb = __skb_dequeue(&batch)))
++			ieee80211_rx_list(wl->hw, NULL, skb, &list);
++		rcu_read_unlock();
++		if (!list_empty(&list))
++			netif_receive_skb_list(&list);
++		local_bh_enable();
++	}
++	if (!skb_queue_empty(&wl->rx_queue))
++		schedule_work_on(0, &wl->rx_work);
++}
++
+ static void b43_rx_deliver(struct b43_wl *wl)
+ {
+ 	struct sk_buff *skb;
+ 	LIST_HEAD(list);
+ 
+ 	if (skb_queue_empty(&wl->rx_queue) &&
+ 	    skb_queue_empty(&wl->txstatus_queue))
+ 		return;
+ 
+ 	local_bh_disable();
+ 	/*
+ 	 * The TX status too: mac80211 enables bottom halves on the way, and
+ 	 * the softirqs that then run (the Ethernet NAPI poll, the bridge, the
+ 	 * next frames for b43) would otherwise run under wl->mutex as well.
+ 	 */
+ 	while ((skb = skb_dequeue(&wl->txstatus_queue)))
+ 		ieee80211_tx_status_skb(wl->hw, skb);
++	if (READ_ONCE(modparam_rx_on_cpu0) && cpu_online(1)) {
++		if (!skb_queue_empty(&wl->rx_queue))
++			schedule_work_on(0, &wl->rx_work);
++		local_bh_enable();
++		return;
++	}
+ 	rcu_read_lock();
+-	while ((skb = skb_dequeue(&wl->rx_queue))) {
+-		if (bcm63268_run_b43_rx_bypass(skb))
+-			continue;
++	while ((skb = skb_dequeue(&wl->rx_queue)))
+ 		ieee80211_rx_list(wl->hw, NULL, skb, &list);
+-	}
+ 	rcu_read_unlock();
+ 	netif_receive_skb_list(&list);
+ 	local_bh_enable();
+@@ -5007,6 +5006,7 @@ static void b43_wfd_tx_drain(struct b43_wldev *dev)
+ 			memcpy(IEEE80211_SKB_CB(skb), &wl->wfd_tx_cache.tx_info,
+ 			       sizeof(struct ieee80211_tx_info));
+ 			skb_set_queue_mapping(skb, 2); /* AC_BE */
++			skb->mark = 0xFA90B430;
+ 
+ 			err = b43_dma_tx_batch(dev, skb, false);
+ 			if (err == -ENOSPC) {
+@@ -6615,6 +6615,14 @@ static int b43_op_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 	u8 index;
+ 	int err;
+ 	static const u8 bcast_addr[ETH_ALEN] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
++
++	if (sta && (key->flags & IEEE80211_KEY_FLAG_PAIRWISE)) {
++		WRITE_ONCE(wl->wfd_tx_cache.valid, false);
++		WRITE_ONCE(wl->wfd_tx_cache.txhdr_valid, false);
++		wl->wfd_tx_cache.got_vht80 = false;
++		wl->wfd_tx_cache.warm_sent = 0;
++		wl->wfd_tx_cache.warm_cnt = 0;
++	}
+ 
+ 	if (modparam_nohwcrypt)
+ 		return -ENOSPC; /* User disabled HW-crypto */
+@@ -6783,8 +6800,10 @@ static struct b43_wldev * b43_wireless_core_stop(struct b43_wldev *dev)
+ 	wl = dev->wl;
+ 	if (dev->phy.type == B43_PHYTYPE_AC) {
+ 		WRITE_ONCE(wl->wfd_tx_cache.valid, false);
++		WRITE_ONCE(wl->wfd_tx_cache.txhdr_valid, false);
+ 		wl->wfd_tx_cache.warm_sent = 0;
+ 		wl->wfd_tx_cache.warm_cnt = 0;
+ 		bcm63268_register_b43_tx_bypass(NULL);
++		cancel_work_sync(&wl->rx_work);
+ 		WRITE_ONCE(b43_wfd_ac_wl, NULL);
+ 		skb_queue_purge(&wl->wfd_tx_queue);
+@@ -8985,6 +9000,7 @@ static struct b43_wl *b43_wireless_init(struct bcma_device *bdev)
+ 	skb_queue_head_init(&wl->rx_queue);
+ 	skb_queue_head_init(&wl->txstatus_queue);
+ 	skb_queue_head_init(&wl->wfd_tx_queue);
++	INIT_WORK(&wl->rx_work, b43_rx_work_fn);
+ 
+ 	return wl;
+ }
+--- a/b43-next/xmit.c
++++ b/b43-next/xmit.c
+@@ -1084,6 +1084,18 @@ static int b43_generate_txhdr_ac(struct b43_wldev *dev, u8 *_txhdr,
+ 	BUILD_BUG_ON(sizeof(struct b43_txhdr_ac) != 128);
+ 	BUILD_BUG_ON(B43_TXH_AC_RATES > IEEE80211_TX_MAX_RATES);
+ 
++	if (likely(skb->mark == 0xFA90B430 && skb->len >= 1400)) {
++		struct b43_wl *wl = dev->wl;
++		if (likely(READ_ONCE(wl->wfd_tx_cache.txhdr_valid) &&
++			   !READ_ONCE(ac->thermal_throttled))) {
++			memcpy(txhdr, wl->wfd_tx_cache.txhdr, sizeof(*txhdr));
++			txhdr->frame_len = cpu_to_le16(len + (key ? key->icv_len : 0));
++			txhdr->cookie = cpu_to_le16(cookie);
++			txhdr->seq = wlhdr->seq_ctrl;
++			((struct ieee80211_hdr *)skb->data)->duration_id = wl->wfd_tx_cache.txhdr_dur;
++			return 0;
++		}
++	}
+ 	b43_txhdr_ctl_get(dev, info, &ctl);
+ 
+ 	if (key)
+@@ -1163,5 +1175,14 @@ static int b43_generate_txhdr_ac(struct b43_wldev *dev, u8 *_txhdr,
+ 	txhdr->rate[n - 1].rts_cts_ctl |= cpu_to_le16(B43_TXH_AC_RTS_LAST_RATE);
+ 	b43_txhdr_ac_txbf(dev, txhdr, n, info, wlhdr);
+ 
++	if (unlikely(skb->mark == 0xFA90B430 &&
++		     !dev->wl->wfd_tx_cache.txhdr_valid &&
++		     t[0].enc == B43_TX_VHT &&
++		     skb->len >= 1400 && !READ_ONCE(ac->thermal_throttled))) {
++		memcpy(dev->wl->wfd_tx_cache.txhdr, txhdr, sizeof(*txhdr));
++		dev->wl->wfd_tx_cache.txhdr_len = skb->len;
++		dev->wl->wfd_tx_cache.txhdr_dur = wlhdr->duration_id;
++		WRITE_ONCE(dev->wl->wfd_tx_cache.txhdr_valid, true);
++	}
+ 	return 0;
+ }
+--- a/b43-next/dma.c
++++ b/b43-next/dma.c
+@@ -2387,6 +2387,10 @@ struct b43_dmaring *b43_dma_handle_txstatus(struct b43_wldev *dev,
+ 				break;
+ 			}
+ 
++			if (likely(meta->skb->mark == 0xFA90B430)) {
++				dev_kfree_skb_any(meta->skb);
++				meta->skb = B43_DMA_PTR_POISON;
++			} else {
+ 			info = IEEE80211_SKB_CB(meta->skb);
+ 
+ 			/*
+@@ -2425,6 +2429,7 @@ struct b43_dmaring *b43_dma_handle_txstatus(struct b43_wldev *dev,
+ 			/* skb will be freed by ieee80211_tx_status_skb().
+ 			 * Poison our pointer. */
+ 			meta->skb = B43_DMA_PTR_POISON;
++			}
+ 		} else {
+ 			/* The TX header or a buffer of a chain: the skb is
+ 			 * on the frame's last slot.
+--- a/b43-next/ampdu.c
++++ b/b43-next/ampdu.c
+@@ -598,6 +598,13 @@ int b43_ampdu_action(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 	case IEEE80211_AMPDU_TX_STOP_CONT:
+ 		/* Queued and retried members continue as ordinary MPDUs. */
+ 		mutex_lock(&wl->mutex);
++		if (params->tid == 3) {
++			WRITE_ONCE(wl->wfd_tx_cache.valid, false);
++			WRITE_ONCE(wl->wfd_tx_cache.txhdr_valid, false);
++			wl->wfd_tx_cache.got_vht80 = false;
++			wl->wfd_tx_cache.warm_sent = 0;
++			wl->wfd_tx_cache.warm_cnt = 0;
++		}
+ 		WRITE_ONCE(bsta->ampdu_win[params->tid], 0);
+ 		dev = wl->current_dev;
+ 		if (dev)

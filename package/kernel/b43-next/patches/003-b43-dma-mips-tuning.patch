@@ -1,0 +1,70 @@
+--- a/b43-next/dma.c
++++ b/b43-next/dma.c
+@@ -31,8 +31,21 @@
+ #include <linux/skbuff.h>
+ #include <linux/etherdevice.h>
+ #include <linux/slab.h>
++#include <linux/moduleparam.h>
+ #include <asm/div64.h>
+ 
++static bool modparam_rx_uncached;
++module_param_named(rx_uncached, modparam_rx_uncached, bool, 0644);
++MODULE_PARM_DESC(rx_uncached, "Use uncached coherent RX buffers with memcpy on non-coherent hosts (default: 0, zero-copy page_pool)");
++
++static bool modparam_txhdr_uncached;
++module_param_named(txhdr_uncached, modparam_txhdr_uncached, bool, 0644);
++MODULE_PARM_DESC(txhdr_uncached, "Use uncached coherent TX header cache on non-coherent hosts (default: 0)");
++
++static unsigned int modparam_rx_bufsize = 0;
++module_param_named(rx_bufsize, modparam_rx_bufsize, uint, 0644);
++MODULE_PARM_DESC(rx_bufsize, "Max single-descriptor RX buffer size in bytes (default: 0, firmware default)");
++
+ 
+ /*
+  * The fewest TX slots a frame takes: its TX header and one buffer. A header
+@@ -914,7 +927,7 @@
+ 			 * DSL-3580L. The RX side gets bgmac's values in the RX
+ 			 * branch below.
+ 			 */
+-			if (ring->dev->dev->core_rev >= 40)
++			if (ring->dev->dev->core_rev >= 22)
+ 				enable |= B43_DMA64_TXMR_2 |
+ 					  B43_DMA64_TXBURST_128 |
+ 					  B43_DMA64_TXPREFETCH_16 |
+@@ -969,7 +982,7 @@
+ 			 * Use bgmac's RX values: 128-byte bursts, prefetch 8,
+ 			 * threshold 1.
+ 			 */
+-			if (ring->dev->dev->core_rev >= 40)
++			if (ring->dev->dev->core_rev >= 22)
+ 				value |= B43_DMA64_RXBURST_128 |
+ 					 B43_DMA64_RXPREFETCH_8;
+ 			if (ring->dev->dma.index_is_addr) {
+@@ -1190,6 +1203,9 @@
+ 	} else {
+ 		if (ring->index == 0) {
+ 			ring->rx_buffersize = dev->fw.layout.hdr->rx_buffersize;
++			if (modparam_rx_bufsize >= 1700 &&
++			    modparam_rx_bufsize < ring->rx_buffersize)
++				ring->rx_buffersize = modparam_rx_bufsize;
+ 			ring->frameoffset = dev->fw.layout.hdr->rx_frame_offset;
+ 		} else
+ 			B43_WARN_ON(1);
+@@ -1202,7 +1218,7 @@
+ 		/* An entry of txhdr_cache for each TX_SLOTS_MIN slots */
+ 		BUILD_BUG_ON(B43_TXRING_SLOTS % TX_SLOTS_MIN != 0);
+ 
+-		if (b43_dma_noncoherent(dev)) {
++		if (modparam_txhdr_uncached && b43_dma_noncoherent(dev)) {
+ 			ring->txhdr_cache = dma_alloc_coherent(dev->dev->dma_dev,
+ 					ring->nr_slots / TX_SLOTS_MIN *
+ 					b43_txhdr_size(dev),
+@@ -1252,7 +1268,7 @@
+ 	}
+ txhdr_done:
+ 
+-	if (!for_tx && b43_dma_noncoherent(dev))
++	if (!for_tx && modparam_rx_uncached && b43_dma_noncoherent(dev))
+ 		b43_rx_alloc_uncached(ring);
+ 	if (!for_tx && !ring->rx_coh)
+ 		b43_rx_pool_create(ring);

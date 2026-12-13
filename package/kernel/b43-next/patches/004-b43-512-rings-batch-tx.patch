@@ -1,0 +1,185 @@
+--- a/b43-next/dma.h
++++ b/b43-next/dma.h
+@@ -178,8 +178,8 @@
+ #define B43_DMA0_RX_AC_FO		40
+ 
+ /* DMA engine tuning knobs */
+-#define B43_TXRING_SLOTS		256
+-#define B43_RXRING_SLOTS		256
++#define B43_TXRING_SLOTS		512
++#define B43_RXRING_SLOTS		512
+ #define B43_DMA0_RX_FW598_BUFSIZE	(B43_DMA0_RX_FW598_FO + IEEE80211_MAX_FRAME_LEN)
+ #define B43_DMA0_RX_FW351_BUFSIZE	(B43_DMA0_RX_FW351_FO + IEEE80211_MAX_FRAME_LEN)
+ /* The longest frame that DMA receives, PLCP header included: the longest
+@@ -398,6 +398,8 @@
+ 			    struct sk_buff_head *mpdus);
+ int b43_dma_tx(struct b43_wldev *dev,
+ 	       struct sk_buff *skb);
++int b43_dma_tx_batch(struct b43_wldev *dev, struct sk_buff *skb, bool poke);
++void b43_dma_tx_poke(struct b43_wldev *dev, u8 queue_prio);
+ bool b43_dma_tx_room(struct b43_wldev *dev, u8 queue_prio);
+ void b43_dma_handle_txstatus(struct b43_wldev *dev,
+ 			     const struct b43_txstatus *status);
+--- a/b43-next/dma.c
++++ b/b43-next/dma.c
+@@ -1786,7 +1786,8 @@
+ 
+ static int dma_tx_fragment(struct b43_dmaring *ring,
+ 			   struct sk_buff *skb,
+-			   const struct b43_txhdr_ampdu *ampdu)
++			   const struct b43_txhdr_ampdu *ampdu,
++			   bool poke)
+ {
+ 	const struct b43_dma_ops *ops = ring->ops;
+ 	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
+@@ -1870,7 +1871,7 @@
+ 	if (tx_epoch)
+ 		ring->ac_epoch = ac_epoch;
+ 	/* Now transfer the whole frame, or the A-MPDU after its last member. */
+-	if (ampdu && !ampdu->last)
++	if (!poke || (ampdu && !ampdu->last))
+ 		return 0;
+ 	wmb();
+ 	ops->poke_tx(ring, next_slot(ring, ring->current_slot));
+@@ -1936,7 +1937,7 @@
+ 	       ring->ampdu_pending < B43_AMPDU_TX_MAX_PENDING;
+ }
+ 
+-int b43_dma_tx(struct b43_wldev *dev, struct sk_buff *skb)
++int b43_dma_tx_batch(struct b43_wldev *dev, struct sk_buff *skb, bool poke)
+ {
+ 	struct b43_dmaring *ring;
+ 	struct ieee80211_hdr *hdr;
+@@ -1950,6 +1951,7 @@
+ 		/* Set the more-data bit. Ucode will clear it on
+ 		 * the last frame for us. */
+ 		hdr->frame_control |= cpu_to_le16(IEEE80211_FCTL_MOREDATA);
++		poke = true;
+ 	} else {
+ 		/* Decide by priority where to put this frame. */
+ 		ring = select_ring_by_priority(
+@@ -1985,7 +1987,7 @@
+ 	/* Frames sent outside an A-MPDU report ordinary rate-control status. */
+ 	if (!dev->fw.layout.ampdu)
+ 		info->flags &= ~IEEE80211_TX_CTL_AMPDU;
+-	err = dma_tx_fragment(ring, skb, NULL);
++	err = dma_tx_fragment(ring, skb, NULL, poke);
+ 	if (unlikely(err == -ENOKEY)) {
+ 		/* Drop this packet, as we don't have the encryption key
+ 		 * anymore and must not transmit it unencrypted. */
+@@ -2013,6 +2015,19 @@
+ 	return err;
+ }
+ 
++int b43_dma_tx(struct b43_wldev *dev, struct sk_buff *skb)
++{
++	return b43_dma_tx_batch(dev, skb, true);
++}
++
++void b43_dma_tx_poke(struct b43_wldev *dev, u8 queue_prio)
++{
++	struct b43_dmaring *ring = select_ring_by_priority(dev, queue_prio);
++
++	wmb();
++	ring->ops->poke_tx(ring, next_slot(ring, ring->current_slot));
++}
++
+ static int first_used_slot(struct b43_dmaring *ring)
+ {
+ 	int firstused = ring->current_slot - ring->used_slots + 1;
+@@ -2123,7 +2138,7 @@
+ 		ampdu[0].preload = 0;
+ 	ring->queue_prio = queue_prio;
+ 	for (i = 0; i < n; i++) {
+-		err = dma_tx_fragment(ring, skbs[i], &ampdu[i]);
++		err = dma_tx_fragment(ring, skbs[i], &ampdu[i], ampdu[i].last);
+ 		if (unlikely(err)) {
+ 			dma_tx_unwind(ring, old_used_slots);
+ 			B43_WARN_ON(ring->current_slot != old_top_slot);
+--- a/b43-next/main.c
++++ b/b43-next/main.c
+@@ -104,9 +104,17 @@
+  * hangs to the sounding; one that does (MediaTek, OnePlus Nord 2) gains
+  * nothing measurable at one or two rooms.
+  */
+-static int modparam_txbf;
+-module_param_named(txbf, modparam_txbf, int, 0444);
+-MODULE_PARM_DESC(txbf, "AC-PHY: beamform to VHT beamformees (default off)");
++static int modparam_txbf = 1;
++module_param_named(txbf, modparam_txbf, int, 0644);
++MODULE_PARM_DESC(txbf, "AC-PHY: beamform to VHT beamformees (default on)");
++
++static unsigned int modparam_tx_batch = 64;
++module_param_named(tx_batch, modparam_tx_batch, uint, 0644);
++MODULE_PARM_DESC(tx_batch, "Batch up to N MPDUs per PCIe TXINDEX MMIO write (default 32)");
++
++static bool modparam_tx_in_irq = true;
++module_param_named(tx_in_irq, modparam_tx_in_irq, bool, 0644);
++MODULE_PARM_DESC(tx_in_irq, "Run TX refill inline in IRQ thread after RX/TX status delivery (default 1)");
+ MODULE_PARM_DESC(nohwcrypt, "Disable hardware encryption.");
+ 
+ static int modparam_hwtkip;
+@@ -2784,6 +2792,8 @@
+ 	local_bh_enable();
+ }
+ 
++static void b43_tx_work(struct work_struct *work);
++
+ static irqreturn_t b43_interrupt_thread_handler(int irq, void *dev_id)
+ {
+ 	struct b43_wldev *dev = dev_id;
+@@ -2792,6 +2802,8 @@
+ 	b43_do_interrupt_thread(dev);
+ 	mutex_unlock(&dev->wl->mutex);
+ 	b43_rx_deliver(dev->wl);
++	if (READ_ONCE(modparam_tx_in_irq) && work_pending(&dev->wl->tx_work))
++		b43_tx_work(&dev->wl->tx_work);
+ 
+ 	return IRQ_HANDLED;
+ }
+@@ -4942,6 +4954,8 @@
+ 	struct ieee80211_txq *txq;
+ 	struct sk_buff *skb;
+ 	bool ht = b43_ampdu_tx_host(dev);
++	unsigned int batch = max_t(unsigned int, READ_ONCE(modparam_tx_batch), 1);
++	unsigned int unpoked = 0;
+ 	int err, taken = 0;
+ 	bool ofdm = false;
+ 
+@@ -4965,6 +4979,8 @@
+ 		}
+ 		while (b43_dma_tx_room(dev, ac) &&
+ 		       (skb = ieee80211_tx_dequeue(hw, txq))) {
++			bool mcast = !!(IEEE80211_SKB_CB(skb)->flags &
++					IEEE80211_TX_CTL_SEND_AFTER_DTIM);
+ 			taken++;
+ 			if (unlikely(skb->len < 2 + 2 + 6 ||
+ 				     !b43_tx_rates_ok(dev,
+@@ -4978,15 +4994,25 @@
+ 				break;
+ 			}
+ 			b43_tx_update_hwps(dev, skb);
+-			err = b43_dma_tx(dev, skb);
++			err = b43_dma_tx_batch(dev, skb, mcast);
+ 			if (err == -ENOSPC) {
+ 				skb_queue_head(&wl->tx_queue[ac], skb);
+ 				wl->tx_queue_stopped[ac] = true;
+ 				break;
+ 			}
+-			if (unlikely(err))
++			if (unlikely(err)) {
+ 				ieee80211_free_txskb(hw, skb);
++				continue;
++			}
++			if (!mcast && ++unpoked >= batch) {
++				b43_dma_tx_poke(dev, ac);
++				unpoked = 0;
++			}
+ 		}
++		if (unpoked) {
++			b43_dma_tx_poke(dev, ac);
++			unpoked = 0;
++		}
+ 		ieee80211_return_txq(hw, txq, false);
+ 		if (wl->tx_queue_stopped[ac] || ofdm)
+ 			break;

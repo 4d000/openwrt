@@ -1,0 +1,416 @@
+--- a/b43-next/b43.h
++++ b/b43-next/b43.h
+@@ -1208,4 +1208,19 @@ struct b43_wl {
+ 	/* Flag that implement the queues stopping. */
+ 	bool tx_queue_stopped[B43_QOS_QUEUE_NUM];
++	/* Open-source Phase 2 WFD DL mac80211 TX Bypass (isolated on TID 3 / AC_BE) */
++	struct sk_buff_head wfd_tx_queue;
++	struct {
++		bool valid;
++		bool ccmp;
++		bool got_vht80;
++		u8 sta_mac[ETH_ALEN];
++		u8 bssid[ETH_ALEN];
++		u16 seq_ctrl;
++		u32 warm_sent;
++		u32 warm_cnt;
++		u64 ccmp_pn;
++		struct ieee80211_key_conf *hw_key;
++		struct ieee80211_tx_info tx_info;
++	} wfd_tx_cache;
+ 	/* Whether a station has a ps_release waiting, see struct b43_sta. */
+ 	atomic_t ps_release;
+--- a/b43-next/main.c
++++ b/b43-next/main.c
+@@ -116,6 +116,21 @@ static bool modparam_tx_in_irq = true;
+ MODULE_PARM_DESC(nohwcrypt, "Disable hardware encryption.");
+ 
+ extern int bcm63268_run_b43_rx_bypass(struct sk_buff *skb);
++extern void bcm63268_register_b43_tx_bypass(int (*fn)(struct sk_buff *skb));
++
++static bool modparam_wfd_tx_bypass = true;
++module_param_named(wfd_tx_bypass, modparam_wfd_tx_bypass, bool, 0644);
++MODULE_PARM_DESC(wfd_tx_bypass, "Bypass mac80211 TX path for FAP0 WFD DL frames on AC-PHY TID 3 (default 1)");
++
++static int modparam_wfd_tx_amsdu = 4;
++module_param_named(wfd_tx_amsdu, modparam_wfd_tx_amsdu, int, 0644);
++MODULE_PARM_DESC(wfd_tx_amsdu, "Zero-copy SG max A-MSDU subframes (0=off, 2..7, default 4)");
++
++static unsigned long modparam_wfd_tx_bypass_hits;
++module_param_named(wfd_tx_bypass_hits, modparam_wfd_tx_bypass_hits, ulong, 0444);
++static unsigned long modparam_wfd_tx_mpdus;
++module_param_named(wfd_tx_mpdus, modparam_wfd_tx_mpdus, ulong, 0444);
++static struct b43_wl *b43_wfd_ac_wl;
+ 
+ static int modparam_hwtkip;
+ module_param_named(hwtkip, modparam_hwtkip, int, 0444);
+@@ -2807,7 +2816,8 @@ static irqreturn_t b43_interrupt_thread_handler(int irq, void *dev_id)
+ 	b43_do_interrupt_thread(dev);
+ 	mutex_unlock(&dev->wl->mutex);
+ 	b43_rx_deliver(dev->wl);
+-	if (READ_ONCE(modparam_tx_in_irq) && work_pending(&dev->wl->tx_work))
++	if (READ_ONCE(modparam_tx_in_irq) &&
++	    (work_pending(&dev->wl->tx_work) || !skb_queue_empty(&dev->wl->wfd_tx_queue)))
+ 		b43_tx_work(&dev->wl->tx_work);
+ 
+ 	return IRQ_HANDLED;
+@@ -4805,6 +4815,265 @@ static bool b43_tx_is_ofdm(struct b43_wldev *dev, struct sk_buff *skb)
+ 	return rate->hw_value >= B43_OFDM_RATE_6MB;
+ }
+ 
++static int b43_wfd_tx_enqueue(struct sk_buff *skb)
++{
++	struct b43_wl *wl = READ_ONCE(b43_wfd_ac_wl);
++
++	if (unlikely(!wl || !READ_ONCE(modparam_wfd_tx_bypass)))
++		return 0;
++	/* NULL skb = NAPI-end coalescing kick for any remaining tail packets */
++	if (unlikely(!skb)) {
++		if (!skb_queue_empty(&wl->wfd_tx_queue) && !work_pending(&wl->tx_work))
++			schedule_work_on(cpu_online(1) ? 1 : 0, &wl->tx_work);
++		return 1;
++	}
++	if (unlikely(skb->protocol != htons(ETH_P_IP) ||
++		     skb->len < 200 || skb_headroom(skb) < 32))
++		return 0;
++
++	/*
++	 * Warmup phase: route EXACTLY 128 WFD DL IPv4 frames through mac80211
++	 * on TID 3 (AC_BE) using skb->priority = 256 + 3 (cfg80211_classify8021d
++	 * magic range 256..263) so mac80211 opens ADDBA Block Ack on TID 3 and
++	 * minstrel_ht ramps to VHT-MCS 9 80MHz SGI 2x2. Concurrent frames stay
++	 * on TID 0 so zero TID 3 frames remain in flight when valid flips true.
++	 */
++	if (unlikely(!READ_ONCE(wl->wfd_tx_cache.valid))) {
++		if (wl->wfd_tx_cache.warm_sent < 512) {
++			wl->wfd_tx_cache.warm_sent++;
++			skb->priority = 256 + 3; /* Force TID 3 (AC_BE) */
++		} else if (++wl->wfd_tx_cache.warm_sent > 1024) {
++			wl->wfd_tx_cache.warm_sent = READ_ONCE(wl->wfd_tx_cache.warm_cnt);
++		}
++		return 0;
++	}
++	if (!ether_addr_equal(skb->data, wl->wfd_tx_cache.sta_mac))
++		return 0;
++	if (unlikely(skb_queue_len(&wl->wfd_tx_queue) >= 512)) {
++		dev_kfree_skb_any(skb);
++		return 1;
++	}
++
++	skb_queue_tail(&wl->wfd_tx_queue, skb);
++	/* Coalesce up to 4 subframes before waking CPU1; NAPI-end kick handles tails */
++	if (skb_queue_len(&wl->wfd_tx_queue) >= 4 && !work_pending(&wl->tx_work))
++		schedule_work_on(cpu_online(1) ? 1 : 0, &wl->tx_work);
++	return 1;
++}
++
++static void b43_wfd_tx_drain(struct b43_wldev *dev)
++{
++	struct b43_wl *wl = dev->wl;
++	unsigned int batch = 0, limit = 128;
++	struct sk_buff *skb;
++
++	if (unlikely(!wl->wfd_tx_cache.valid || skb_queue_empty(&wl->wfd_tx_queue)))
++		return;
++
++	while (batch < limit && b43_dma_tx_room(dev, 2) &&
++	       (skb = skb_dequeue(&wl->wfd_tx_queue))) {
++		bool ccmp = wl->wfd_tx_cache.ccmp && wl->wfd_tx_cache.hw_key;
++		unsigned int hdr_len = ccmp ? 34 : 26;
++		u8 *p;
++		int err;
++
++		{
++		int max_sf = READ_ONCE(modparam_wfd_tx_amsdu);
++		if (max_sf >= 2 && skb->len > ETH_HLEN &&
++		    !skb_is_nonlinear(skb) && skb_headroom(skb) >= hdr_len + 8) {
++			struct sk_buff *nxt = skb_peek(&wl->wfd_tx_queue);
++			if (nxt && nxt->len > ETH_HLEN && !skb_is_nonlinear(nxt) &&
++			    skb_headroom(nxt) >= 8) {
++				unsigned int ip1 = skb->len - ETH_HLEN;
++				unsigned int sf1 = 14 + 8 + ip1;
++				unsigned int pad1 = (4 - (sf1 & 3)) & 3;
++				unsigned int ip2 = nxt->len - ETH_HLEN;
++				unsigned int sf2 = 14 + 8 + ip2;
++				unsigned int body = sf1 + pad1 + sf2;
++				unsigned int max_body = (max_sf <= 5) ? 7935 : 11454;
++				if (body <= max_body && skb_tailroom(skb) >= pad1) {
++					u8 smac1[ETH_ALEN];
++					struct sk_buff *tail = NULL;
++					int n_sf = 1;
++					if (max_sf > 7)
++						max_sf = 7;
++					memcpy(smac1, skb->data + ETH_ALEN, ETH_ALEN);
++
++					/* Zero-copy SF1 in skb headroom + pad1 in tailroom */
++					p = skb_push(skb, hdr_len + 8);
++					p[0] = 0x88;
++					p[1] = ccmp ? 0x42 : 0x02;
++					p[2] = 0x00;
++					p[3] = 0x00;
++					memcpy(p + 4,  wl->wfd_tx_cache.sta_mac, ETH_ALEN);
++					memcpy(p + 10, wl->wfd_tx_cache.bssid,   ETH_ALEN);
++					memcpy(p + 16, wl->wfd_tx_cache.bssid,   ETH_ALEN);
++					p[22] = wl->wfd_tx_cache.seq_ctrl & 0xFF;
++					p[23] = (wl->wfd_tx_cache.seq_ctrl >> 8) & 0xFF;
++					wl->wfd_tx_cache.seq_ctrl = (wl->wfd_tx_cache.seq_ctrl + 0x10) & 0xFFF0;
++					p[24] = 0x83; /* A-MSDU Present (0x80) | TID 3 */
++					p[25] = 0x00;
++					if (ccmp) {
++						u64 pn = ++wl->wfd_tx_cache.ccmp_pn;
++						p[26] = pn & 0xFF;
++						p[27] = (pn >> 8) & 0xFF;
++						p[28] = 0x00;
++						p[29] = ((wl->wfd_tx_cache.hw_key->keyidx & 3) << 6) | 0x20;
++						p[30] = (pn >> 16) & 0xFF;
++						p[31] = (pn >> 24) & 0xFF;
++						p[32] = (pn >> 32) & 0xFF;
++						p[33] = (pn >> 40) & 0xFF;
++					}
++					p += hdr_len;
++					memcpy(p, wl->wfd_tx_cache.sta_mac, ETH_ALEN);
++					memcpy(p + 6, smac1, ETH_ALEN);
++					p[12] = ((8 + ip1) >> 8) & 0xFF;
++					p[13] = (8 + ip1) & 0xFF;
++					p[14] = 0xAA; p[15] = 0xAA; p[16] = 0x03; p[17] = 0x00;
++					p[18] = 0x00; p[19] = 0x00; p[20] = 0x08; p[21] = 0x00;
++					if (pad1)
++						memset(skb_put(skb, pad1), 0, pad1);
++					body = sf1 + pad1;
++
++					/* Chain 2..max_sf subframes via zero-copy frag_list */
++					while (n_sf < max_sf) {
++						u8 smacn[ETH_ALEN], *q;
++						unsigned int ipn, sfn, padn;
++						struct sk_buff *n2;
++						nxt = skb_peek(&wl->wfd_tx_queue);
++						if (!nxt || nxt->len <= ETH_HLEN ||
++						    skb_is_nonlinear(nxt) || skb_headroom(nxt) < 8)
++							break;
++						ipn = nxt->len - ETH_HLEN;
++						sfn = 14 + 8 + ipn;
++						if (body + sfn > max_body)
++							break;
++						/* If we had a previous chained subframe, pad it to 4B */
++						if (tail) {
++							padn = (4 - (tail->len & 3)) & 3;
++							if (padn) {
++								if (body + padn + sfn > max_body || skb_tailroom(tail) < padn)
++									break;
++								memset(skb_put(tail, padn), 0, padn);
++								skb->len += padn;
++								skb->data_len += padn;
++								body += padn;
++							}
++						}
++						n2 = skb_dequeue(&wl->wfd_tx_queue);
++						memcpy(smacn, n2->data + ETH_ALEN, ETH_ALEN);
++						q = skb_push(n2, 8);
++						memcpy(q, wl->wfd_tx_cache.sta_mac, ETH_ALEN);
++						memcpy(q + 6, smacn, ETH_ALEN);
++						q[12] = ((8 + ipn) >> 8) & 0xFF;
++						q[13] = (8 + ipn) & 0xFF;
++						q[14] = 0xAA; q[15] = 0xAA; q[16] = 0x03; q[17] = 0x00;
++						q[18] = 0x00; q[19] = 0x00; q[20] = 0x08; q[21] = 0x00;
++						n2->next = NULL;
++						if (!tail)
++							skb_shinfo(skb)->frag_list = n2;
++						else
++							tail->next = n2;
++						tail = n2;
++						skb->len += n2->len;
++						skb->data_len += n2->len;
++						skb->truesize += n2->truesize;
++						body += sfn;
++						n_sf++;
++					}
++
++					memcpy(IEEE80211_SKB_CB(skb), &wl->wfd_tx_cache.tx_info,
++					       sizeof(struct ieee80211_tx_info));
++					skb_set_queue_mapping(skb, 2); /* AC_BE */
++					skb->mark = 0xFA90B430;
++					err = b43_dma_tx_batch(dev, skb, false);
++					if (unlikely(err)) {
++						dev_kfree_skb_any(skb);
++						continue;
++					}
++					modparam_wfd_tx_bypass_hits += n_sf;
++					modparam_wfd_tx_mpdus++;
++					batch++;
++					continue;
++				}
++			}
++		}
++		}
++
++		{
++			u8 smac[ETH_ALEN];
++			memcpy(smac, skb->data + ETH_ALEN, ETH_ALEN);
++			p = skb_push(skb, hdr_len + 8 - ETH_HLEN);
++
++			/* 802.11 QoS Data (FromDS=1, Protected if CCMP, isolated TID 3 / AC_BE) */
++			p[0] = 0x88;
++			p[1] = ccmp ? 0x42 : 0x02;
++			p[2] = 0x00;
++			p[3] = 0x00;
++			memcpy(p + 4,  wl->wfd_tx_cache.sta_mac, ETH_ALEN);
++			memcpy(p + 10, wl->wfd_tx_cache.bssid,   ETH_ALEN);
++			memcpy(p + 16, smac,                     ETH_ALEN);
++			p[22] = wl->wfd_tx_cache.seq_ctrl & 0xFF;
++			p[23] = (wl->wfd_tx_cache.seq_ctrl >> 8) & 0xFF;
++			wl->wfd_tx_cache.seq_ctrl = (wl->wfd_tx_cache.seq_ctrl + 0x10) & 0xFFF0;
++			p[24] = 0x03; /* TID 3 (AC_BE, dedicated to WFD TX Bypass) */
++			p[25] = 0x00;
++
++			if (ccmp) {
++				u64 pn = ++wl->wfd_tx_cache.ccmp_pn;
++				p[26] = pn & 0xFF;
++				p[27] = (pn >> 8) & 0xFF;
++				p[28] = 0x00;
++				p[29] = ((wl->wfd_tx_cache.hw_key->keyidx & 3) << 6) | 0x20;
++				p[30] = (pn >> 16) & 0xFF;
++				p[31] = (pn >> 24) & 0xFF;
++				p[32] = (pn >> 32) & 0xFF;
++				p[33] = (pn >> 40) & 0xFF;
++			}
++
++			/* 8-byte LLC/SNAP for IPv4 */
++			p[hdr_len + 0] = 0xAA; p[hdr_len + 1] = 0xAA;
++			p[hdr_len + 2] = 0x03; p[hdr_len + 3] = 0x00;
++			p[hdr_len + 4] = 0x00; p[hdr_len + 5] = 0x00;
++			p[hdr_len + 6] = 0x08; p[hdr_len + 7] = 0x00;
++
++			memcpy(IEEE80211_SKB_CB(skb), &wl->wfd_tx_cache.tx_info,
++			       sizeof(struct ieee80211_tx_info));
++			skb_set_queue_mapping(skb, 2); /* AC_BE */
++
++			err = b43_dma_tx_batch(dev, skb, false);
++			if (err == -ENOSPC) {
++				skb_pull(skb, hdr_len + 8 - ETH_HLEN);
++				memcpy(skb->data, wl->wfd_tx_cache.sta_mac, ETH_ALEN);
++				memcpy(skb->data + ETH_ALEN, smac, ETH_ALEN);
++				skb->data[12] = 0x08; skb->data[13] = 0x00;
++				skb_queue_head(&wl->wfd_tx_queue, skb);
++				break;
++			}
++			if (unlikely(err)) {
++				dev_kfree_skb_any(skb);
++				continue;
++			}
++			modparam_wfd_tx_bypass_hits++;
++			modparam_wfd_tx_mpdus++;
++			batch++;
++		}
++	}
++	if (batch) {
++		b43_dma_tx_poke(dev, 2);
++		if (unlikely(time_after(jiffies, wl->wfd_tx_cache.last_refresh + HZ / 2))) {
++			struct ieee80211_sta *sta;
++			rcu_read_lock();
++			sta = ieee80211_find_sta(wl->wfd_tx_cache.tx_info.control.vif,
++						 wl->wfd_tx_cache.sta_mac);
++			if (sta)
++				ieee80211_refresh_tx_agg_session_timer(sta, 3);
++			rcu_read_unlock();
++			wl->wfd_tx_cache.last_refresh = jiffies;
++		}
++	}
++}
++
+ static void b43_tx_work(struct work_struct *work)
+ {
+ 	struct b43_wl *wl = container_of(work, struct b43_wl, tx_work);
+@@ -4822,5 +4947,6 @@ static void b43_tx_work(struct work_struct *work)
+ 	if (atomic_xchg(&wl->ps_release, 0))
+ 		b43_ps_release(wl);
+ again:
++	b43_wfd_tx_drain(dev);
+ 	for (queue_num = 0; queue_num < B43_QOS_QUEUE_NUM; queue_num++) {
+ 		while (skb_queue_len(&wl->tx_queue[queue_num])) {
+@@ -4999,6 +5104,52 @@ static bool b43_tx_pull(struct b43_wldev *dev, bool check_ofdm)
+ 				break;
+ 			}
+ 			b43_tx_update_hwps(dev, skb);
++			/* Snapshot ONLY TID 3 warmup frames when bypass is enabled; NEVER touch TID 0! */
++			if (READ_ONCE(modparam_wfd_tx_bypass) &&
++			    !READ_ONCE(wl->wfd_tx_cache.valid) &&
++			    dev->phy.type == B43_PHYTYPE_AC && ac == 2 && !mcast &&
++			    skb->len >= 34) {
++				const u8 *h = skb->data;
++				struct ieee80211_tx_info *ti = IEEE80211_SKB_CB(skb);
++				if (h[0] == 0x88 && (h[1] & 0x03) == 0x02 &&
++				    (h[24] & 0x8F) == 0x03 && !is_multicast_ether_addr(h + 4) &&
++				    (!ti->control.hw_key ||
++				     ti->control.hw_key->cipher == WLAN_CIPHER_SUITE_CCMP)) {
++					if (!ether_addr_equal(wl->wfd_tx_cache.sta_mac, h + 4) ||
++					    wl->wfd_tx_cache.hw_key != ti->control.hw_key) {
++						wl->wfd_tx_cache.ccmp = (ti->control.hw_key != NULL);
++						wl->wfd_tx_cache.hw_key = ti->control.hw_key;
++						memcpy(wl->wfd_tx_cache.sta_mac, h + 4,  ETH_ALEN);
++						memcpy(wl->wfd_tx_cache.bssid,   h + 10, ETH_ALEN);
++						wl->wfd_tx_cache.warm_cnt = 0;
++					}
++					wl->wfd_tx_cache.seq_ctrl =
++						(((u16)h[22] | ((u16)h[23] << 8)) + 0x10) & 0xFFF0;
++					if (ti->control.hw_key) {
++						wl->wfd_tx_cache.ccmp_pn =
++							(u64)h[26] | ((u64)h[27] << 8) |
++							((u64)h[30] << 16) | ((u64)h[31] << 24) |
++							((u64)h[32] << 32) | ((u64)h[33] << 40);
++					}
++					if (wl->wfd_tx_cache.warm_cnt == 0) {
++						memcpy(&wl->wfd_tx_cache.tx_info, ti, sizeof(*ti));
++						wl->wfd_tx_cache.tx_info.tx_time_est = 0;
++					} else if ((ti->flags & IEEE80211_TX_CTL_AMPDU) &&
++						   (ti->control.rates[0].flags & IEEE80211_TX_RC_VHT_MCS) &&
++						   (ti->control.rates[0].flags & IEEE80211_TX_RC_80_MHZ_WIDTH) &&
++						   ieee80211_rate_get_vht_nss(&ti->control.rates[0]) >= 2 &&
++						   ieee80211_rate_get_vht_mcs(&ti->control.rates[0]) >= 8) {
++						memcpy(&wl->wfd_tx_cache.tx_info, ti, sizeof(*ti));
++						wl->wfd_tx_cache.tx_info.tx_time_est = 0;
++						if ((ti->control.rates[0].flags & IEEE80211_TX_RC_SHORT_GI) &&
++						    ieee80211_rate_get_vht_mcs(&ti->control.rates[0]) == 9)
++							wl->wfd_tx_cache.got_vht80 = true;
++					}
++					if (++wl->wfd_tx_cache.warm_cnt >= 128 &&
++					    (wl->wfd_tx_cache.got_vht80 || wl->wfd_tx_cache.warm_cnt >= 512))
++						WRITE_ONCE(wl->wfd_tx_cache.valid, true);
++				}
++			}
+ 			err = b43_dma_tx_batch(dev, skb, mcast);
+ 			if (err == -ENOSPC) {
+ 				skb_queue_head(&wl->tx_queue[ac], skb);
+@@ -6490,6 +6630,14 @@ static struct b43_wldev * b43_wireless_core_stop(struct b43_wldev *dev)
+ 	if (!dev)
+ 		return NULL;
+ 	wl = dev->wl;
++	if (dev->phy.type == B43_PHYTYPE_AC) {
++		WRITE_ONCE(wl->wfd_tx_cache.valid, false);
++		wl->wfd_tx_cache.warm_sent = 0;
++		wl->wfd_tx_cache.warm_cnt = 0;
++		bcm63268_register_b43_tx_bypass(NULL);
++		WRITE_ONCE(b43_wfd_ac_wl, NULL);
++		skb_queue_purge(&wl->wfd_tx_queue);
++	}
+ redo:
+ 	if (!dev || b43_status(dev) < B43_STAT_STARTED)
+ 		return dev;
+@@ -6594,6 +6735,10 @@ static int b43_wireless_core_start(struct b43_wldev *dev)
+ 	/* Start data flow (TX/RX). */
+ 	b43_mac_enable(dev);
+ 	b43_write32(dev, B43_MMIO_GEN_IRQ_MASK, dev->irq_mask);
++	if (dev->phy.type == B43_PHYTYPE_AC) {
++		WRITE_ONCE(b43_wfd_ac_wl, dev->wl);
++		bcm63268_register_b43_tx_bypass(b43_wfd_tx_enqueue);
++	}
+ 
+ 	/* Start maintenance work */
+ 	b43_periodic_tasks_setup(dev);
+@@ -8730,6 +8875,7 @@ static struct b43_wl *b43_wireless_init(struct bcma_device *bdev)
+ 	}
+ 	skb_queue_head_init(&wl->rx_queue);
+ 	skb_queue_head_init(&wl->txstatus_queue);
++	skb_queue_head_init(&wl->wfd_tx_queue);
+ 
+ 	return wl;
+ }
