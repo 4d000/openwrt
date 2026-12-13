@@ -1,3 +1,14 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Adnan Lozic <its4d000@gmail.com>
+Date: Sun, 13 Dec 2026 18:25:00 +0100
+Subject: [PATCH] bcma: add BCM6362/BCM63168 SoC WLAN host bus support
+
+Add support for big-endian wrapperless BCMA SoC buses and wire up the
+BCM6362/BCM63168 integrated WLAN backplane host driver
+(brcm,bcm6362-wlan-bus-axi) for BMIPS BCM63268-family SoCs.
+
+Signed-off-by: Adnan Lozic <its4d000@gmail.com>
+---
 --- a/include/linux/bcma/bcma.h
 +++ b/include/linux/bcma/bcma.h
 @@ -340,6 +340,8 @@ struct bcma_bus {

@@ -8,6 +8,7 @@
 #include <linux/delay.h>
 #include <linux/leds.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/spi/spi.h>
 #include "leds.h"
@@ -91,6 +92,8 @@ struct msp430_led {
 	u8 id;
 };
 
+static DEFINE_MUTEX(msp430_lock);
+
 static inline int msp430_cmd(struct spi_device *spi, u8 tx[MSP430_CMD_BYTES],
 			     u8 rx[MSP430_CMD_BYTES])
 {
@@ -103,9 +106,11 @@ static inline int msp430_cmd(struct spi_device *spi, u8 tx[MSP430_CMD_BYTES],
 	int rc;
 
 	memset(rx, 0, MSP430_CMD_BYTES);
-	udelay(1000);
 
+	mutex_lock(&msp430_lock);
+	usleep_range(1000, 1500);
 	rc = spi_sync_transfer(spi, &t, 1);
+	mutex_unlock(&msp430_lock);
 	if (rc)
 		dev_err(dev, "spi error %d\n", rc);
 

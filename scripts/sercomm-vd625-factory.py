@@ -22,6 +22,7 @@ import argparse
 import gzip
 import hashlib
 import os
+from typing import Optional
 import struct
 import subprocess
 import tempfile
@@ -79,7 +80,7 @@ def openssl_aes256_cbc(data: bytes, key: bytes, iv: bytes, decrypt: bool = False
 
 
 def pack_image(in_path: str, out_path: str, version: str = "OpenWrt",
-               pid_path: str | None = None, openssl_bin: str = "openssl",
+               pid_path: Optional[str] = None, openssl_bin: str = "openssl",
                raw_kfs: bool = False):
     with open(in_path, "rb") as f:
         raw_bytes = f.read()
@@ -112,8 +113,8 @@ def pack_image(in_path: str, out_path: str, version: str = "OpenWrt",
     plaintext = pid + b"\r\n" + b"\x00" * 14 + inner_sha + gz_bytes
 
     ver_b = version.encode("ascii")[:31]
-    rand_field = os.urandom(32)
-    iv_field = os.urandom(32)
+    rand_field = hashlib.sha256(b"vd625-rand:" + ver_b + inner_sha).digest()
+    iv_field = hashlib.sha256(b"vd625-iv:" + ver_b + inner_sha).digest()
     size_field = str(len(plaintext)).encode("ascii")
 
     key = derive_aes_key(rand_field, ver_b)
@@ -128,7 +129,7 @@ def pack_image(in_path: str, out_path: str, version: str = "OpenWrt",
         f.write(hdr + ciphertext)
 
 
-def inspect_image(img_path: str, extract_gz: str | None = None, openssl_bin: str = "openssl"):
+def inspect_image(img_path: str, extract_gz: Optional[str] = None, openssl_bin: str = "openssl"):
     with open(img_path, "rb") as f:
         raw = f.read()
 
@@ -149,7 +150,8 @@ def inspect_image(img_path: str, extract_gz: str | None = None, openssl_bin: str
 
     key = derive_aes_key(rand_field, ver_b)
     print(f"Image: {img_path} ({len(raw)} bytes)")
-    print(f"  Version    : {ver_b.split(b'\\x00', 1)[0].decode('ascii', errors='replace')}")
+    ver_str = ver_b.split(b"\x00", 1)[0].decode("ascii", errors="replace")
+    print(f"  Version    : {ver_str}")
     print(f"  Plain Size : {size_str}")
     print(f"  Outer SHA  : {'OK' if sha_ok else 'MISMATCH'} ({outer_sha_hdr.hex()[:16]}...)")
     print(f"  AES Key    : {key.decode('ascii')}")

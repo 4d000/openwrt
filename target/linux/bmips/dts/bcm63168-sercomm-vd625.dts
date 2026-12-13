@@ -59,7 +59,7 @@
 		brcm,sprom = "brcm/bcm6362-sprom.bin";
 	};
 
-	/* 5 GHz BCM4360 (PCIe 0000:01:00.0, 14e4:4360) — for b43-next */
+	/* 5 GHz BCM4360 (PCIe 0000:01:00.0, 14e4:4360) */
 	bcm4360-sprom {
 		compatible = "brcm,bcma-sprom";
 
@@ -117,37 +117,44 @@
 
 		led@1 {
 			reg = <1>;
-			label = "red:mobile";
+			function = LED_FUNCTION_MOBILE;
+			color = <LED_COLOR_ID_RED>;
 		};
 
 		led@2 {
 			reg = <2>;
-			label = "green:mobile";
+			function = LED_FUNCTION_MOBILE;
+			color = <LED_COLOR_ID_GREEN>;
 		};
 
 		led@3 {
 			reg = <3>;
-			label = "blue:mobile";
+			function = LED_FUNCTION_MOBILE;
+			color = <LED_COLOR_ID_BLUE>;
 		};
 
 		led_internet_red: led@4 {
 			reg = <4>;
-			label = "red:internet";
+			function = LED_FUNCTION_WAN;
+			color = <LED_COLOR_ID_RED>;
 		};
 
 		led@5 {
 			reg = <5>;
-			label = "red:phone";
+			function = "phone";
+			color = <LED_COLOR_ID_RED>;
 		};
 
 		led@6 {
 			reg = <6>;
-			label = "green:phone";
+			function = "phone";
+			color = <LED_COLOR_ID_GREEN>;
 		};
 
 		led@7 {
 			reg = <7>;
-			label = "green:wifi";
+			function = LED_FUNCTION_WLAN;
+			color = <LED_COLOR_ID_GREEN>;
 		};
 
 		led_power_white: led@8 {
@@ -158,7 +165,8 @@
 
 		led@9 {
 			reg = <9>;
-			label = "green:internet";
+			function = LED_FUNCTION_WAN;
+			color = <LED_COLOR_ID_GREEN>;
 		};
 	};
 };
