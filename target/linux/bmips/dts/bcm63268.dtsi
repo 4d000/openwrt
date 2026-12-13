@@ -481,15 +481,18 @@
 			clocks = <&periph_clk BCM63268_CLK_GMAC>,
 				 <&periph_clk BCM63268_CLK_ROBOSW>,
 				 <&periph_clk BCM63268_CLK_ROBOSW250>,
+				 <&periph_clk BCM63268_CLK_FAP0>,
 				 <&timer_clk BCM63268_TCLK_EPHY1>,
 				 <&timer_clk BCM63268_TCLK_EPHY2>,
 				 <&timer_clk BCM63268_TCLK_EPHY3>,
-				 <&timer_clk BCM63268_TCLK_GPHY1>;
+				 <&timer_clk BCM63268_TCLK_GPHY1>,
+				 <&timer_clk BCM63268_TCLK_FAP1>;
 
 			resets = <&periph_rst BCM63268_RST_ENETSW>,
 				 <&periph_rst BCM63268_RST_EPHY>;
 
-			power-domains = <&periph_pwr BCM63268_POWER_DOMAIN_ROBOSW>;
+			power-domains = <&periph_pwr BCM63268_POWER_DOMAIN_ROBOSW>,
+					<&periph_pwr BCM63268_POWER_DOMAIN_FAP>;
 
 			dma-rx = <0>;
 			dma-tx = <1>;

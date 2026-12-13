@@ -1,0 +1,24 @@
+#!/bin/sh
+# Pin Wi-Fi (b43_next/PCIe) IRQs to CPU1 and Ethernet/FAP0 IRQs to CPU0 on dual-core BCM63168/BCM63268
+
+[ "$ACTION" = "add" ] || exit 0
+[ -d /sys/devices/system/cpu/cpu1 ] || exit 0
+
+pin_irqs() {
+	for irq in $(grep -E 'b43|bcma|pcie' /proc/interrupts | awk -F: '{print $1}' | tr -d ' '); do
+		echo 2 > "/proc/irq/$irq/smp_affinity" 2>/dev/null || true
+	done
+	for irq in $(grep -iE 'enetsw|fap|dma' /proc/interrupts | awk -F: '{print $1}' | tr -d ' '); do
+		echo 1 > "/proc/irq/$irq/smp_affinity" 2>/dev/null || true
+	done
+}
+
+case "$INTERFACE" in
+	eth0)
+		pin_irqs
+		;;
+	phy*-ap*)
+		# b43_next calls request_irq() on ndo_open(), shortly after netdev add
+		( sleep 3; pin_irqs ) &
+		;;
+esac
