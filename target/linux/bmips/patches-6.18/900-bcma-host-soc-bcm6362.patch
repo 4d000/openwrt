@@ -22,7 +22,7 @@ Signed-off-by: Adnan Lozic <its4d000@gmail.com>
  
 --- a/drivers/bcma/bcma_private.h
 +++ b/drivers/bcma/bcma_private.h
-@@ -117,6 +117,20 @@ static inline void __exit bcma_host_soc_
+@@ -119,6 +119,20 @@ static inline void __exit bcma_host_soc_
  }
  #endif /* CONFIG_BCMA_HOST_SOC && CONFIG_OF */
  
@@ -41,11 +41,11 @@ Signed-off-by: Adnan Lozic <its4d000@gmail.com>
 +#endif
 +
  /* driver_pci.c */
+ #ifdef CONFIG_BCMA_DRIVER_PCI
  u32 bcma_pcie_read(struct bcma_drv_pci *pc, u32 address);
- void bcma_pcie_write(struct bcma_drv_pci *pc, u32 address, u32 data);
 --- a/drivers/bcma/Makefile
 +++ b/drivers/bcma/Makefile
-@@ -13,6 +13,7 @@ bcma-$(CONFIG_BCMA_DRIVER_GPIO)		+= driv
+@@ -14,6 +14,7 @@ bcma-$(CONFIG_BCMA_DRIVER_GPIO)		+= driv
  bcma-$(CONFIG_BCMA_FALLBACK_SPROM)	+= fallback-sprom.o
  bcma-$(CONFIG_BCMA_HOST_PCI)		+= host_pci.o
  bcma-$(CONFIG_BCMA_HOST_SOC)		+= host_soc.o
@@ -73,7 +73,7 @@ Signed-off-by: Adnan Lozic <its4d000@gmail.com>
  	(*eromptr)++;
  	return ent;
  }
-@@ -318,6 +320,12 @@ static int bcma_get_next_core(struct bcm
+@@ -316,6 +318,12 @@ static int bcma_get_next_core(struct bcm
  		case BCMA_CORE_GCI:
  		/* Not used yet: case BCMA_CORE_OOB_ROUTER: */
  			break;
